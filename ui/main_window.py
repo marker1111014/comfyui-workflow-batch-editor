@@ -265,6 +265,7 @@ class MainWindow(QMainWindow):
                 ("keep", "保持原樣"),
                 ("black", "黑色 (Black)"),
                 ("white", "白色 (White)"),
+                ("nude", "全裸 (Nude)"),
             ],
             default_value="keep",
         )
@@ -437,7 +438,12 @@ class MainWindow(QMainWindow):
 
         self._populate_lora_strengths(summary)
 
-        color_map = {"black": "黑色 (Black)", "white": "白色 (White)", "unknown": "未知"}
+        color_map = {
+            "black": "黑色 (Black)",
+            "white": "白色 (White)",
+            "nude": "全裸 (Nude)",
+            "unknown": "未知",
+        }
         self.detected_badge.setText(
             f"已掃描 {len(self.workflows)} 個 · 內衣: {color_map.get(summary.detected_bra_color, '未知')}"
         )

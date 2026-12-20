@@ -177,3 +177,75 @@ def test_multi_lora_strength_overrides(
     assert loras[63]["widgets_values"] == ["character_Jeanne_Alter_lora.safetensors", 0.9]
     assert loras[63]["widgets_values_named"]["strength_model"] == 0.9
 
+
+def test_nude_clothing_option(
+    real_workflows_dir: Path, tmp_path: Path
+) -> None:
+    summary = scan_workflows_folder(real_workflows_dir)
+    out_dir = tmp_path / "nude_out"
+
+    opts = BatchOptions(
+        old_traits=summary.detected_traits,
+        new_traits=summary.detected_traits,
+        old_lora=summary.detected_lora,
+        new_lora=summary.detected_lora,
+        clothing_color="nude",
+        extra_clothing="black thighhighs",
+        excluded_extra_filenames={"01bra_lace.json"},
+        output_mode="new_folder",
+        output_dir=out_dir,
+    )
+    res = execute_batch(summary.workflows, opts)
+    assert res.updated_files == 42
+
+    # 01bra_lace.json: black lace bra -> nude, excluded from black thighhighs
+    d01 = json.loads((out_dir / "01bra_lace.json").read_text(encoding="utf-8"))
+    pos01 = [n for n in d01["nodes"] if n["id"] == 11][0]["widgets_values"][0]
+    tags01 = [t.strip() for t in pos01.split(",")]
+    assert "nude" in tags01
+    assert "black lace bra" not in tags01
+    assert "black thighhighs" not in tags01
+
+    # 02back.json: black lace bra -> nude, black lace underwear removed, black thighhighs before nude
+    d02 = json.loads((out_dir / "02back.json").read_text(encoding="utf-8"))
+    pos02 = [n for n in d02["nodes"] if n["id"] == 11][0]["widgets_values"][0]
+    tags02 = [t.strip() for t in pos02.split(",")]
+    assert "nude" in tags02
+    assert "black lace bra" not in tags02
+    assert "black lace underwear" not in tags02
+    assert tags02.index("black thighhighs") < tags02.index("nude")
+
+    # 07kiss.json: must preserve 'nude bald faceless man' intact!
+    d07 = json.loads((out_dir / "07kiss.json").read_text(encoding="utf-8"))
+    pos07 = [n for n in d07["nodes"] if n["id"] == 11][0]["widgets_values"][0]
+    tags07 = [t.strip() for t in pos07.split(",")]
+    assert "nude" in tags07
+    assert "nude bald faceless man" in tags07
+
+    # Re-scan nude folder: should detect bra_color='nude' and NOT include 'nude' in detected_traits
+    summary_nude = scan_workflows_folder(out_dir)
+    assert summary_nude.detected_bra_color == "nude"
+    assert "nude" not in summary_nude.detected_traits.lower()
+
+    # Round-trip back from nude -> white lace bra: must NOT touch 'nude bald faceless man'
+    opts_back = BatchOptions(
+        old_traits=summary_nude.detected_traits,
+        new_traits=summary_nude.detected_traits,
+        old_lora=summary_nude.detected_lora,
+        new_lora=summary_nude.detected_lora,
+        clothing_color="white",
+        extra_clothing="none",
+        excluded_extra_filenames=set(),
+        output_mode="overwrite",
+        create_backup=False,
+    )
+    execute_batch(summary_nude.workflows, opts_back)
+
+    d07_back = json.loads((out_dir / "07kiss.json").read_text(encoding="utf-8"))
+    pos07_back = [n for n in d07_back["nodes"] if n["id"] == 11][0]["widgets_values"][0]
+    tags07_back = [t.strip() for t in pos07_back.split(",")]
+    assert "white lace bra" in tags07_back
+    assert "nude" not in tags07_back
+    assert "nude bald faceless man" in tags07_back
+
+

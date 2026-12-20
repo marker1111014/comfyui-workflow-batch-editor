@@ -209,6 +209,9 @@ def _detect_bra_color(tags: List[str]) -> Tuple[bool, bool, str]:
         if t == "white lace bra":
             bra_color = "white"
             break
+        if t == "nude":
+            bra_color = "nude"
+            break
     return has_bra, has_underwear, bra_color
 
 
@@ -218,7 +221,7 @@ def _extract_candidate_traits(prompt: str) -> str:
     result: List[str] = []
     for tag in tags:
         low = tag.lower()
-        if low in ("black lace bra", "white lace bra", "lace bra"):
+        if low in ("black lace bra", "white lace bra", "lace bra", "nude"):
             break
         if low in EXTRA_CLOTHING_SET:
             continue
@@ -409,9 +412,9 @@ def transform_prompt(
                 prompt_sub = prompt.replace(old_traits.strip(), new_traits.strip(), 1)
                 tags = _split_tags(prompt_sub)
     elif new_tags and not old_tags:
-        # If user didn't specify old_traits, replace everything before lace bra
+        # If user didn't specify old_traits, replace everything before lace bra or nude
         bra_idx = next(
-            (i for i, t in enumerate(tags) if t.lower() in ("black lace bra", "white lace bra", "lace bra")),
+            (i for i, t in enumerate(tags) if t.lower() in ("black lace bra", "white lace bra", "lace bra", "nude")),
             None,
         )
         if bra_idx is not None:
@@ -419,13 +422,30 @@ def transform_prompt(
             tags = new_tags + preserved_extra + tags[bra_idx:]
             replaced_traits_end_idx = len(new_tags)
 
-    # 2. Update clothing color (lace bra & lace underwear separately)
-    if clothing_color in ("black", "white"):
+    # 2. Update clothing color (lace bra & lace underwear, or nude)
+    if clothing_color == "nude":
         updated_tags: List[str] = []
+        nude_inserted = False
         for t in tags:
             low = t.lower()
-            if low in ("black lace bra", "white lace bra", "lace bra"):
-                updated_tags.append(f"{clothing_color} lace bra")
+            if low in ("black lace bra", "white lace bra", "lace bra", "nude"):
+                if not nude_inserted:
+                    updated_tags.append("nude")
+                    nude_inserted = True
+            elif low in ("black lace underwear", "white lace underwear", "lace underwear"):
+                continue
+            else:
+                updated_tags.append(t)
+        tags = updated_tags
+    elif clothing_color in ("black", "white"):
+        updated_tags = []
+        bra_inserted = False
+        for t in tags:
+            low = t.lower()
+            if low in ("black lace bra", "white lace bra", "lace bra", "nude"):
+                if not bra_inserted:
+                    updated_tags.append(f"{clothing_color} lace bra")
+                    bra_inserted = True
             elif low in ("black lace underwear", "white lace underwear", "lace underwear"):
                 updated_tags.append(f"{clothing_color} lace underwear")
             else:
@@ -438,12 +458,12 @@ def transform_prompt(
         cleaned_tags = [t for t in tags if t.lower() not in EXTRA_CLOTHING_SET]
 
         if extra_clothing != "none" and extra_clothing.strip():
-            # Insert right before lace bra if present, else right after character traits
+            # Insert right before lace bra / nude if present, else right after character traits
             insert_idx = next(
                 (
                     i
                     for i, t in enumerate(cleaned_tags)
-                    if t.lower() in ("black lace bra", "white lace bra", "lace bra")
+                    if t.lower() in ("black lace bra", "white lace bra", "lace bra", "nude")
                 ),
                 None,
             )
