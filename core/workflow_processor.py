@@ -119,6 +119,37 @@ def _find_positive_prompt_node(data: Dict[str, Any]) -> Optional[Dict[str, Any]]
     return None
 
 
+def _get_prompt_text(node: Dict[str, Any]) -> str:
+    named = node.get("widgets_values_named")
+    if isinstance(named, dict) and "text" in named:
+        return str(named["text"])
+    vals = node.get("widgets_values")
+    if isinstance(vals, list) and vals:
+        return str(vals[0])
+    return ""
+
+
+def _get_lora_info(node: Dict[str, Any]) -> Tuple[str, float]:
+    named = node.get("widgets_values_named")
+    vals = node.get("widgets_values") or []
+    name = ""
+    strength = 1.0
+    if isinstance(named, dict) and "lora_name" in named:
+        name = str(named["lora_name"])
+        raw_strength = named.get("strength_model", vals[1] if len(vals) >= 2 else 1.0)
+    elif isinstance(vals, list) and vals:
+        name = str(vals[0])
+        raw_strength = vals[1] if len(vals) >= 2 else 1.0
+    else:
+        raw_strength = 1.0
+
+    try:
+        strength = float(raw_strength)
+    except (TypeError, ValueError):
+        strength = 1.0
+    return name, strength
+
+
 def _find_character_lora_node(
     data: Dict[str, Any], target_lora_name: str = ""
 ) -> Optional[Dict[str, Any]]:
@@ -135,8 +166,8 @@ def _find_character_lora_node(
     if target_lora_name:
         target_lower = target_lora_name.strip().lower()
         for node in lora_nodes:
-            vals = node.get("widgets_values") or []
-            if vals and str(vals[0]).strip().lower() == target_lower:
+            name, _ = _get_lora_info(node)
+            if name.strip().lower() == target_lower:
                 return node
 
     # 2. Match node ID 63 if present
@@ -146,8 +177,8 @@ def _find_character_lora_node(
 
     # 3. Match a LoRA starting with "character_"
     for node in lora_nodes:
-        vals = node.get("widgets_values") or []
-        if vals and "character_" in str(vals[0]).lower():
+        name, _ = _get_lora_info(node)
+        if "character_" in name.lower():
             return node
 
     # 4. Fallback to last LoRA node in the chain
@@ -208,26 +239,12 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
             raw = file_path.read_text(encoding="utf-8")
             data = json.loads(raw)
             pos_node = _find_positive_prompt_node(data)
-            pos_prompt = ""
-            pos_id = None
-            if pos_node and isinstance(pos_node.get("widgets_values"), list) and pos_node["widgets_values"]:
-                pos_prompt = str(pos_node["widgets_values"][0])
-                pos_id = pos_node.get("id")
+            pos_prompt = _get_prompt_text(pos_node) if pos_node else ""
+            pos_id = pos_node.get("id") if pos_node else None
 
             lora_node = _find_character_lora_node(data)
-            lora_name = ""
-            lora_strength = 1.0
-            lora_id = None
-            if lora_node and isinstance(lora_node.get("widgets_values"), list):
-                vals = lora_node["widgets_values"]
-                if len(vals) >= 1:
-                    lora_name = str(vals[0])
-                if len(vals) >= 2:
-                    try:
-                        lora_strength = float(vals[1])
-                    except (TypeError, ValueError):
-                        lora_strength = 1.0
-                lora_id = lora_node.get("id")
+            lora_name, lora_strength = _get_lora_info(lora_node) if lora_node else ("", 1.0)
+            lora_id = lora_node.get("id") if lora_node else None
 
             tags = _split_tags(pos_prompt)
             has_bra, has_underwear, bra_color = _detect_bra_color(tags)
@@ -411,8 +428,8 @@ def apply_to_workflow_data(
     pos_node = _find_positive_prompt_node(new_data)
     old_prompt = ""
     new_prompt = ""
-    if pos_node and isinstance(pos_node.get("widgets_values"), list) and pos_node["widgets_values"]:
-        old_prompt = str(pos_node["widgets_values"][0])
+    if pos_node:
+        old_prompt = _get_prompt_text(pos_node)
         new_prompt = transform_prompt(
             old_prompt,
             old_traits=options.old_traits,
@@ -421,30 +438,39 @@ def apply_to_workflow_data(
             extra_clothing=options.extra_clothing,
             exclude_extra=exclude_extra,
         )
-        pos_node["widgets_values"][0] = new_prompt
+        if isinstance(pos_node.get("widgets_values"), list) and pos_node["widgets_values"]:
+            pos_node["widgets_values"][0] = new_prompt
+        if isinstance(pos_node.get("widgets_values_named"), dict):
+            pos_node["widgets_values_named"]["text"] = new_prompt
 
     lora_node = _find_character_lora_node(new_data, options.old_lora)
     old_lora = ""
     new_lora = ""
     old_strength = 1.0
     new_strength = 1.0
-    if lora_node and isinstance(lora_node.get("widgets_values"), list) and lora_node["widgets_values"]:
-        vals = lora_node["widgets_values"]
-        old_lora = str(vals[0])
+    if lora_node:
+        old_lora, old_strength = _get_lora_info(lora_node)
         new_lora = options.new_lora.strip() if options.new_lora.strip() else old_lora
-        vals[0] = new_lora
 
-        if len(vals) >= 2:
-            try:
-                old_strength = float(vals[1])
-            except (TypeError, ValueError):
-                old_strength = 1.0
+        if isinstance(lora_node.get("widgets_values"), list) and lora_node["widgets_values"]:
+            vals = lora_node["widgets_values"]
+            vals[0] = new_lora
+            if len(vals) >= 2 and options.lora_strength is not None:
+                s = float(options.lora_strength)
+                vals[1] = int(s) if s.is_integer() else s
+
+        if isinstance(lora_node.get("widgets_values_named"), dict):
+            named = lora_node["widgets_values_named"]
+            named["lora_name"] = new_lora
             if options.lora_strength is not None:
-                new_strength = float(options.lora_strength)
-                # Keep clean int if whole number like 1
-                vals[1] = int(new_strength) if new_strength.is_integer() else new_strength
-            else:
-                new_strength = old_strength
+                s = float(options.lora_strength)
+                clean_s = int(s) if s.is_integer() else s
+                if "strength_model" in named:
+                    named["strength_model"] = clean_s
+                if "strength_clip" in named:
+                    named["strength_clip"] = clean_s
+
+        new_strength = float(options.lora_strength) if options.lora_strength is not None else old_strength
 
     diff = WorkflowDiff(
         filename=filename,

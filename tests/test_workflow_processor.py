@@ -93,17 +93,23 @@ def test_batch_update_and_sequential_reedit(
 
     # Check non-excluded file with underwear: 02back.json
     d02 = json.loads((out_dir / "02back.json").read_text(encoding="utf-8"))
-    pos02 = [n for n in d02["nodes"] if n["id"] == 11][0]["widgets_values"][0]
+    node11_02 = [n for n in d02["nodes"] if n["id"] == 11][0]
+    pos02 = node11_02["widgets_values"][0]
     assert pos02.startswith(f"{new_traits}, black thighhighs, white lace bra")
     assert "white lace underwear" in pos02
     assert "black lace underwear" not in pos02
+    assert node11_02["widgets_values_named"]["text"] == pos02
 
-    # Verify LoRA node 63 updated, other LoRAs untouched
-    loras02 = {n["id"]: n["widgets_values"] for n in d02["nodes"] if n["type"] == "LoraLoaderModelOnly"}
-    assert loras02[63] == ["character_Saber_lora.safetensors", 0.85]
-    assert loras02[59] == ["Z3ZZ4-000036.safetensors", 0.8]
-    assert loras02[61] == ["Dark_Slider_Anima.safetensors", -1.5]
-    assert loras02[62] == ["anima-base-1-light-concepts-v31.safetensors", 1]
+    # Verify LoRA node 63 updated (both widgets_values and widgets_values_named), other LoRAs untouched
+    lora_nodes_02 = {n["id"]: n for n in d02["nodes"] if n["type"] == "LoraLoaderModelOnly"}
+    assert lora_nodes_02[63]["widgets_values"] == ["character_Saber_lora.safetensors", 0.85]
+    assert lora_nodes_02[63]["widgets_values_named"] == {
+        "lora_name": "character_Saber_lora.safetensors",
+        "strength_model": 0.85,
+    }
+    assert lora_nodes_02[59]["widgets_values"] == ["Z3ZZ4-000036.safetensors", 0.8]
+    assert lora_nodes_02[61]["widgets_values"] == ["Dark_Slider_Anima.safetensors", -1.5]
+    assert lora_nodes_02[62]["widgets_values"] == ["anima-base-1-light-concepts-v31.safetensors", 1]
 
     # Sequential 2nd edit: rescan out_dir, switch extra to white pantyhose & color to black
     summary2 = scan_workflows_folder(out_dir)
