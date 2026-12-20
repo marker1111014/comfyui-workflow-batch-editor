@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QDialog,
+    QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -21,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.logger import get_log_file_path, get_recent_logs
-from core.workflow_processor import WorkflowDiff, WorkflowInfo
+from core.workflow_processor import LoraSlotInfo, WorkflowDiff, WorkflowInfo
 
 
 class Card(QFrame):
@@ -208,11 +209,55 @@ class WorkflowRowWidget(QWidget):
             )
 
 
+class LoraStrengthRowWidget(QWidget):
+    def __init__(self, slot: LoraSlotInfo, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.node_id = slot.node_id
+        self._initial_strength = slot.strength
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(4, 1, 4, 1)
+        layout.setSpacing(6)
+
+        self.checkbox = QCheckBox()
+        self.checkbox.setChecked(False)
+        self.checkbox.setToolTip("勾選後會批量修改此 LoRA 強度；未勾選則保持原樣")
+        layout.addWidget(self.checkbox)
+
+        name_lbl = QLabel(slot.lora_name)
+        name_lbl.setToolTip(f"Node #{slot.node_id}: {slot.lora_name}")
+        name_lbl.setStyleSheet("color: #DCE1EE; font-size: 12px; border: none; background: transparent;")
+        layout.addWidget(name_lbl, 1)
+
+        if slot.is_character:
+            layout.addWidget(BadgeLabel("角色", "#231D45", "#C4B5FD", "#4C3D99"))
+
+        self.spin = QDoubleSpinBox()
+        self.spin.setRange(-5.0, 5.0)
+        self.spin.setSingleStep(0.05)
+        self.spin.setDecimals(2)
+        self.spin.setValue(slot.strength)
+        self.spin.setFixedSize(76, 26)
+        self.spin.setStyleSheet("padding: 2px 6px;")
+        self.spin.valueChanged.connect(self._on_value_changed)
+        layout.addWidget(self.spin)
+
+    def _on_value_changed(self, val: float) -> None:
+        if abs(val - self._initial_strength) > 1e-6:
+            self.checkbox.setChecked(True)
+
+    def is_enabled(self) -> bool:
+        return self.checkbox.isChecked()
+
+    def strength_value(self) -> float:
+        return float(self.spin.value())
+
+
 class DiffPreviewDialog(QDialog):
     def __init__(self, diff: WorkflowDiff, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"預覽修改差異 — {diff.filename}")
-        self.resize(780, 520)
+        self.resize(780, 540)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 18, 18, 18)
@@ -232,12 +277,23 @@ class DiffPreviewDialog(QDialog):
         lora_box = Card()
         lora_layout = QVBoxLayout(lora_box)
         lora_layout.setContentsMargins(12, 10, 12, 10)
+        lora_layout.setSpacing(4)
         lora_lbl = QLabel(
             f"<b>角色 LoRA：</b> {diff.old_lora} (權重 {diff.old_strength:g})  →  "
             f"<span style='color:#A78BFA;'>{diff.new_lora}</span> (權重 {diff.new_strength:g})"
         )
         lora_lbl.setWordWrap(True)
         lora_layout.addWidget(lora_lbl)
+
+        if diff.lora_strength_changes:
+            lines = [
+                f"• <b>{name}</b> (Node #{nid}): {old_s:g} → <span style='color:#34D399;'>{new_s:g}</span>"
+                for nid, name, old_s, new_s in diff.lora_strength_changes
+            ]
+            strength_lbl = QLabel("<b>LoRA 強度調整：</b><br>" + "<br>".join(lines))
+            strength_lbl.setWordWrap(True)
+            lora_layout.addWidget(strength_lbl)
+
         layout.addWidget(lora_box)
 
         old_lbl = QLabel("修改前 Positive Prompt：")

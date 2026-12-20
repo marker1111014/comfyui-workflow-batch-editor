@@ -21,6 +21,14 @@ EXTRA_CLOTHING_SET = {t.lower() for t in EXTRA_CLOTHING_OPTIONS}
 
 
 @dataclass
+class LoraSlotInfo:
+    node_id: int
+    lora_name: str
+    strength: float
+    is_character: bool = False
+
+
+@dataclass
 class WorkflowInfo:
     path: Path
     filename: str
@@ -33,6 +41,7 @@ class WorkflowInfo:
     has_underwear: bool
     bra_color: str  # "black", "white", "unknown"
     current_extra_clothing: List[str] = field(default_factory=list)
+    lora_slots: List[LoraSlotInfo] = field(default_factory=list)
     parse_error: Optional[str] = None
 
 
@@ -43,6 +52,7 @@ class ScanSummary:
     detected_lora: str
     detected_lora_strength: float
     detected_bra_color: str
+    detected_lora_slots: List[LoraSlotInfo] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
 
 
@@ -52,7 +62,8 @@ class BatchOptions:
     new_traits: str
     old_lora: str
     new_lora: str
-    lora_strength: Optional[float] = None  # None = keep existing strength
+    lora_strength: Optional[float] = None  # Deprecated single-node override; kept for compatibility
+    lora_strength_overrides: Dict[int, float] = field(default_factory=dict)  # node_id -> strength
     clothing_color: str = "keep"  # "keep", "black", "white"
     extra_clothing: str = "keep"  # "keep", "none", or one of EXTRA_CLOTHING_OPTIONS
     excluded_extra_filenames: Set[str] = field(default_factory=set)
@@ -73,6 +84,7 @@ class WorkflowDiff:
     excluded_extra: bool
     prompt_changed: bool
     lora_changed: bool
+    lora_strength_changes: List[Tuple[int, str, float, float]] = field(default_factory=list)
 
 
 @dataclass
@@ -246,6 +258,20 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
             lora_name, lora_strength = _get_lora_info(lora_node) if lora_node else ("", 1.0)
             lora_id = lora_node.get("id") if lora_node else None
 
+            lora_types = {"LoraLoaderModelOnly", "LoraLoader"}
+            lora_slots: List[LoraSlotInfo] = []
+            for n in data.get("nodes", []):
+                if n.get("type") in lora_types and n.get("id") is not None:
+                    sname, sstrength = _get_lora_info(n)
+                    lora_slots.append(
+                        LoraSlotInfo(
+                            node_id=int(n["id"]),
+                            lora_name=sname,
+                            strength=sstrength,
+                            is_character=(n.get("id") == lora_id),
+                        )
+                    )
+
             tags = _split_tags(pos_prompt)
             has_bra, has_underwear, bra_color = _detect_bra_color(tags)
             extra_found = [t for t in tags if t.lower() in EXTRA_CLOTHING_SET]
@@ -263,6 +289,7 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
                     has_underwear=has_underwear,
                     bra_color=bra_color,
                     current_extra_clothing=extra_found,
+                    lora_slots=lora_slots,
                 )
             )
         except Exception as exc:
@@ -290,12 +317,16 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
     detected_lora = ""
     detected_strength = 1.0
     detected_bra_color = "unknown"
+    detected_lora_slots: List[LoraSlotInfo] = []
 
     if valid:
         # Most common candidate traits
         trait_counts: Dict[str, int] = {}
         lora_counts: Dict[str, int] = {}
         color_counts: Dict[str, int] = {}
+        slot_order: List[int] = []
+        slot_map: Dict[int, LoraSlotInfo] = {}
+
         for w in valid:
             cand = _extract_candidate_traits(w.positive_prompt)
             if cand:
@@ -304,6 +335,19 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
                 lora_counts[w.lora_name] = lora_counts.get(w.lora_name, 0) + 1
             if w.bra_color != "unknown":
                 color_counts[w.bra_color] = color_counts.get(w.bra_color, 0) + 1
+            for slot in w.lora_slots:
+                if slot.node_id not in slot_map:
+                    slot_order.append(slot.node_id)
+                    slot_map[slot.node_id] = LoraSlotInfo(
+                        node_id=slot.node_id,
+                        lora_name=slot.lora_name,
+                        strength=slot.strength,
+                        is_character=slot.is_character,
+                    )
+                elif slot.is_character:
+                    slot_map[slot.node_id].is_character = True
+
+        detected_lora_slots = [slot_map[nid] for nid in slot_order]
 
         if trait_counts:
             detected_traits = max(trait_counts, key=lambda k: trait_counts[k])
@@ -317,11 +361,12 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
             detected_bra_color = max(color_counts, key=lambda k: color_counts[k])
 
     logger.info(
-        "Scan complete: %d valid, %d errors | detected_lora=%s | detected_bra_color=%s",
+        "Scan complete: %d valid, %d errors | detected_lora=%s | detected_bra_color=%s | lora_slots=%d",
         len(valid),
         len(errors),
         detected_lora,
         detected_bra_color,
+        len(detected_lora_slots),
     )
     return ScanSummary(
         workflows=workflows,
@@ -329,6 +374,7 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
         detected_lora=detected_lora,
         detected_lora_strength=detected_strength,
         detected_bra_color=detected_bra_color,
+        detected_lora_slots=detected_lora_slots,
         errors=errors,
     )
 
@@ -453,24 +499,45 @@ def apply_to_workflow_data(
         new_lora = options.new_lora.strip() if options.new_lora.strip() else old_lora
 
         if isinstance(lora_node.get("widgets_values"), list) and lora_node["widgets_values"]:
-            vals = lora_node["widgets_values"]
-            vals[0] = new_lora
-            if len(vals) >= 2 and options.lora_strength is not None:
-                s = float(options.lora_strength)
-                vals[1] = int(s) if s.is_integer() else s
-
+            lora_node["widgets_values"][0] = new_lora
         if isinstance(lora_node.get("widgets_values_named"), dict):
-            named = lora_node["widgets_values_named"]
-            named["lora_name"] = new_lora
-            if options.lora_strength is not None:
-                s = float(options.lora_strength)
-                clean_s = int(s) if s.is_integer() else s
+            lora_node["widgets_values_named"]["lora_name"] = new_lora
+        new_strength = old_strength
+
+    # Build per-node strength overrides
+    effective_overrides: Dict[int, float] = dict(options.lora_strength_overrides)
+    if options.lora_strength is not None and lora_node and lora_node.get("id") is not None:
+        effective_overrides.setdefault(int(lora_node["id"]), float(options.lora_strength))
+
+    lora_strength_changes: List[Tuple[int, str, float, float]] = []
+    lora_types = {"LoraLoaderModelOnly", "LoraLoader"}
+    for node in new_data.get("nodes", []):
+        if node.get("type") not in lora_types or node.get("id") is None:
+            continue
+        nid = int(node["id"])
+        cur_name, cur_strength = _get_lora_info(node)
+        if nid in effective_overrides:
+            target_s = float(effective_overrides[nid])
+            clean_s = int(target_s) if target_s.is_integer() else target_s
+
+            if isinstance(node.get("widgets_values"), list):
+                vals = node["widgets_values"]
+                if len(vals) >= 2:
+                    vals[1] = clean_s
+                if node.get("type") == "LoraLoader" and len(vals) >= 3:
+                    vals[2] = clean_s
+
+            if isinstance(node.get("widgets_values_named"), dict):
+                named = node["widgets_values_named"]
                 if "strength_model" in named:
                     named["strength_model"] = clean_s
                 if "strength_clip" in named:
                     named["strength_clip"] = clean_s
 
-        new_strength = float(options.lora_strength) if options.lora_strength is not None else old_strength
+            if lora_node is not None and nid == lora_node.get("id"):
+                new_strength = target_s
+            if cur_strength != target_s:
+                lora_strength_changes.append((nid, cur_name, cur_strength, target_s))
 
     diff = WorkflowDiff(
         filename=filename,
@@ -482,7 +549,8 @@ def apply_to_workflow_data(
         new_strength=new_strength,
         excluded_extra=exclude_extra,
         prompt_changed=(old_prompt != new_prompt),
-        lora_changed=(old_lora != new_lora or old_strength != new_strength),
+        lora_changed=(old_lora != new_lora or bool(lora_strength_changes)),
+        lora_strength_changes=lora_strength_changes,
     )
     return new_data, diff
 

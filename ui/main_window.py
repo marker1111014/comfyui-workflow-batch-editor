@@ -39,6 +39,7 @@ from ui.widgets import (
     Card,
     DiffPreviewDialog,
     LogViewerDialog,
+    LoraStrengthRowWidget,
     PillSelector,
     WorkflowRowWidget,
 )
@@ -65,14 +66,15 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("ComfyUI 角色工作流批量編輯器")
-        self.resize(1260, 820)
-        self.setMinimumSize(1060, 700)
+        self.resize(1280, 860)
+        self.setMinimumSize(1060, 720)
         self.setAcceptDrops(True)
 
         self.config: AppConfig = load_config()
         self.workflows: List[WorkflowInfo] = []
         self.excluded_extra: Set[str] = set(self.config.excluded_extra_workflows)
         self.row_widgets: Dict[str, WorkflowRowWidget] = {}
+        self.lora_strength_rows: List[LoraStrengthRowWidget] = []
         self._dark_titlebar_applied = False
 
         self._build_ui()
@@ -177,7 +179,7 @@ class MainWindow(QMainWindow):
 
         self.old_traits_edit = QPlainTextEdit()
         self.old_traits_edit.setPlaceholderText("例如：Jeanne Alter, 1girl, solo, long hair, ...")
-        self.old_traits_edit.setFixedHeight(50)
+        self.old_traits_edit.setFixedHeight(44)
         char_lay.addWidget(self.old_traits_edit)
 
         new_lbl = QLabel("替換成的新角色特徵（留空表示不修改角色特徵）：")
@@ -186,7 +188,7 @@ class MainWindow(QMainWindow):
 
         self.new_traits_edit = QPlainTextEdit()
         self.new_traits_edit.setPlaceholderText("貼上新角色的提示詞，例如：Artoria Pendragon, 1girl, solo, blonde hair, green eyes, ...")
-        self.new_traits_edit.setFixedHeight(60)
+        self.new_traits_edit.setFixedHeight(50)
         char_lay.addWidget(self.new_traits_edit)
 
         left_col.addWidget(char_card)
@@ -194,8 +196,8 @@ class MainWindow(QMainWindow):
         # Card 2: Character LoRA
         lora_card = Card()
         lora_lay = QVBoxLayout(lora_card)
-        lora_lay.setContentsMargins(14, 11, 14, 11)
-        lora_lay.setSpacing(6)
+        lora_lay.setContentsMargins(14, 10, 14, 10)
+        lora_lay.setSpacing(5)
 
         lora_title = QLabel("2. 角色 LoRA（純檔名）")
         lora_title.setObjectName("CardTitle")
@@ -225,21 +227,22 @@ class MainWindow(QMainWindow):
         new_lora_row.addWidget(browse_lora_btn)
         lora_lay.addLayout(new_lora_row)
 
-        strength_row = QHBoxLayout()
-        self.override_strength_cb = QCheckBox("同時修改 LoRA 強度為：")
-        self.override_strength_cb.setChecked(False)
-        strength_row.addWidget(self.override_strength_cb)
+        strengths_lbl = QLabel("各 LoRA 強度批量調整（勾選或直接改數值即套用，未勾選維持原值）：")
+        strengths_lbl.setObjectName("FieldLabel")
+        lora_lay.addWidget(strengths_lbl)
 
-        self.lora_strength_spin = QDoubleSpinBox()
-        self.lora_strength_spin.setRange(-5.0, 5.0)
-        self.lora_strength_spin.setSingleStep(0.05)
-        self.lora_strength_spin.setDecimals(2)
-        self.lora_strength_spin.setValue(1.0)
-        self.lora_strength_spin.setEnabled(False)
-        self.override_strength_cb.toggled.connect(self.lora_strength_spin.setEnabled)
-        strength_row.addWidget(self.lora_strength_spin)
-        strength_row.addStretch(1)
-        lora_lay.addLayout(strength_row)
+        self.lora_strengths_box = QFrame()
+        self.lora_strengths_box.setObjectName("LoraBox")
+        self.lora_strengths_box.setStyleSheet(
+            "QFrame#LoraBox { background-color: #0C0F18; border: 1px solid #202638; border-radius: 8px; }"
+        )
+        self.lora_strengths_layout = QVBoxLayout(self.lora_strengths_box)
+        self.lora_strengths_layout.setContentsMargins(6, 4, 6, 4)
+        self.lora_strengths_layout.setSpacing(2)
+        self.lora_strengths_placeholder = QLabel("載入工作流資料夾後，將自動列出所有 LoRA 節點")
+        self.lora_strengths_placeholder.setObjectName("HintLabel")
+        self.lora_strengths_layout.addWidget(self.lora_strengths_placeholder)
+        lora_lay.addWidget(self.lora_strengths_box)
 
         left_col.addWidget(lora_card)
 
@@ -431,7 +434,8 @@ class MainWindow(QMainWindow):
             self.old_traits_edit.setPlainText(summary.detected_traits)
         if summary.detected_lora:
             self.old_lora_edit.setText(summary.detected_lora)
-            self.lora_strength_spin.setValue(summary.detected_lora_strength)
+
+        self._populate_lora_strengths(summary)
 
         color_map = {"black": "黑色 (Black)", "white": "白色 (White)", "unknown": "未知"}
         self.detected_badge.setText(
@@ -447,6 +451,25 @@ class MainWindow(QMainWindow):
                 f"有 {len(summary.errors)} 個檔案讀取失敗，詳細請查看執行日誌。\n"
                 + "\n".join(summary.errors[:5]),
             )
+
+    def _populate_lora_strengths(self, summary: ScanSummary) -> None:
+        while self.lora_strengths_layout.count():
+            item = self.lora_strengths_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self.lora_strength_rows.clear()
+
+        if not summary.detected_lora_slots:
+            lbl = QLabel("未偵測到 LoRA 節點")
+            lbl.setObjectName("HintLabel")
+            self.lora_strengths_layout.addWidget(lbl)
+            return
+
+        for slot in summary.detected_lora_slots:
+            row = LoraStrengthRowWidget(slot)
+            self.lora_strengths_layout.addWidget(row)
+            self.lora_strength_rows.append(row)
 
     def _populate_workflow_list(self) -> None:
         self.wf_list.clear()
@@ -541,14 +564,18 @@ class MainWindow(QMainWindow):
         overwrite = self.overwrite_cb.isChecked()
         out_dir_text = self.out_dir_edit.text().strip()
         out_dir = Path(out_dir_text) if out_dir_text else None
-        strength = self.lora_strength_spin.value() if self.override_strength_cb.isChecked() else None
+        strength_overrides = {
+            row.node_id: row.strength_value()
+            for row in self.lora_strength_rows
+            if row.is_enabled()
+        }
 
         return BatchOptions(
             old_traits=self.old_traits_edit.toPlainText().strip(),
             new_traits=self.new_traits_edit.toPlainText().strip(),
             old_lora=self.old_lora_edit.text().strip(),
             new_lora=self.new_lora_edit.text().strip(),
-            lora_strength=strength,
+            lora_strength_overrides=strength_overrides,
             clothing_color=self.clothing_color_selector.value(),
             extra_clothing=self.extra_clothing_selector.value(),
             excluded_extra_filenames=set(self.excluded_extra),

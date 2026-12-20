@@ -137,3 +137,43 @@ def test_batch_update_and_sequential_reedit(
     assert "black thighhighs" not in pos02_after
     assert "black lace bra" in pos02_after
     assert "black lace underwear" in pos02_after
+
+
+def test_multi_lora_strength_overrides(
+    real_workflows_dir: Path, tmp_path: Path
+) -> None:
+    summary = scan_workflows_folder(real_workflows_dir)
+    assert len(summary.detected_lora_slots) == 4
+    slots_by_id = {s.node_id: s for s in summary.detected_lora_slots}
+    assert slots_by_id[59].lora_name == "Z3ZZ4-000036.safetensors"
+    assert slots_by_id[59].strength == 0.8
+    assert slots_by_id[61].lora_name == "Dark_Slider_Anima.safetensors"
+    assert slots_by_id[61].strength == -1.5
+    assert slots_by_id[62].lora_name == "anima-base-1-light-concepts-v31.safetensors"
+    assert slots_by_id[62].strength == 1.0
+    assert slots_by_id[63].is_character is True
+
+    out_dir = tmp_path / "lora_strengths_out"
+    opts = BatchOptions(
+        old_traits="",
+        new_traits="",
+        old_lora=summary.detected_lora,
+        new_lora="",
+        lora_strength_overrides={59: 0.65, 61: -1.0, 63: 0.9},
+        output_mode="new_folder",
+        output_dir=out_dir,
+    )
+    res = execute_batch(summary.workflows, opts)
+    assert res.updated_files == 42
+
+    d01 = json.loads((out_dir / "01bra_lace.json").read_text(encoding="utf-8"))
+    loras = {n["id"]: n for n in d01["nodes"] if n["type"] == "LoraLoaderModelOnly"}
+    assert loras[59]["widgets_values"] == ["Z3ZZ4-000036.safetensors", 0.65]
+    assert loras[59]["widgets_values_named"]["strength_model"] == 0.65
+    assert loras[61]["widgets_values"] == ["Dark_Slider_Anima.safetensors", -1]
+    assert loras[61]["widgets_values_named"]["strength_model"] == -1
+    # Node 62 was not overridden, should stay 1
+    assert loras[62]["widgets_values"] == ["anima-base-1-light-concepts-v31.safetensors", 1]
+    assert loras[63]["widgets_values"] == ["character_Jeanne_Alter_lora.safetensors", 0.9]
+    assert loras[63]["widgets_values_named"]["strength_model"] == 0.9
+
