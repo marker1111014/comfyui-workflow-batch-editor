@@ -5,7 +5,7 @@ from PySide6.QtWidgets import QApplication
 
 from core.logger import setup_logging
 from ui.main_window import MainWindow
-from ui.theme import DARK_QSS
+from ui.theme import build_dark_qss
 
 
 def main() -> int:
@@ -20,7 +20,7 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     app.setApplicationName("ComfyBatchEditor")
-    app.setStyleSheet(DARK_QSS)
+    app.setStyleSheet(build_dark_qss())
 
     window = MainWindow()
     window.show()

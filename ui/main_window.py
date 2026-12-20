@@ -1,8 +1,9 @@
+import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QDragEnterEvent, QDropEvent
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QShowEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
@@ -45,21 +46,43 @@ from ui.widgets import (
 logger = get_logger("ComfyBatchEditor.UI")
 
 
+def _enable_windows_dark_titlebar(hwnd: int) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        value = ctypes.c_int(1)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / Win10)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, attr, ctypes.byref(value), ctypes.sizeof(value)
+            )
+    except Exception:
+        pass
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("ComfyUI 角色工作流批量編輯器")
-        self.resize(1240, 820)
-        self.setMinimumSize(1020, 680)
+        self.resize(1260, 820)
+        self.setMinimumSize(1060, 700)
         self.setAcceptDrops(True)
 
         self.config: AppConfig = load_config()
         self.workflows: List[WorkflowInfo] = []
         self.excluded_extra: Set[str] = set(self.config.excluded_extra_workflows)
         self.row_widgets: Dict[str, WorkflowRowWidget] = {}
+        self._dark_titlebar_applied = False
 
         self._build_ui()
         self._restore_state()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if not self._dark_titlebar_applied:
+            _enable_windows_dark_titlebar(int(self.winId()))
+            self._dark_titlebar_applied = True
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -72,8 +95,8 @@ class MainWindow(QMainWindow):
         header = QFrame()
         header.setObjectName("HeaderBar")
         header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(20, 14, 20, 14)
-        header_layout.setSpacing(14)
+        header_layout.setContentsMargins(20, 12, 20, 12)
+        header_layout.setSpacing(12)
 
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
@@ -126,16 +149,18 @@ class MainWindow(QMainWindow):
         left_scroll = QScrollArea()
         left_scroll.setWidgetResizable(True)
         left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        left_scroll.viewport().setObjectName("TransparentPane")
         left_container = QWidget()
+        left_container.setObjectName("TransparentPane")
         left_col = QVBoxLayout(left_container)
-        left_col.setContentsMargins(0, 0, 6, 0)
-        left_col.setSpacing(14)
+        left_col.setContentsMargins(0, 0, 4, 0)
+        left_col.setSpacing(10)
 
         # Card 1: Character Traits
         char_card = Card()
         char_lay = QVBoxLayout(char_card)
-        char_lay.setContentsMargins(16, 14, 16, 14)
-        char_lay.setSpacing(8)
+        char_lay.setContentsMargins(14, 11, 14, 11)
+        char_lay.setSpacing(6)
 
         char_hdr = QHBoxLayout()
         char_title = QLabel("1. 角色特徵提示詞")
@@ -152,7 +177,7 @@ class MainWindow(QMainWindow):
 
         self.old_traits_edit = QPlainTextEdit()
         self.old_traits_edit.setPlaceholderText("例如：Jeanne Alter, 1girl, solo, long hair, ...")
-        self.old_traits_edit.setFixedHeight(68)
+        self.old_traits_edit.setFixedHeight(50)
         char_lay.addWidget(self.old_traits_edit)
 
         new_lbl = QLabel("替換成的新角色特徵（留空表示不修改角色特徵）：")
@@ -161,7 +186,7 @@ class MainWindow(QMainWindow):
 
         self.new_traits_edit = QPlainTextEdit()
         self.new_traits_edit.setPlaceholderText("貼上新角色的提示詞，例如：Artoria Pendragon, 1girl, solo, blonde hair, green eyes, ...")
-        self.new_traits_edit.setFixedHeight(84)
+        self.new_traits_edit.setFixedHeight(60)
         char_lay.addWidget(self.new_traits_edit)
 
         left_col.addWidget(char_card)
@@ -169,8 +194,8 @@ class MainWindow(QMainWindow):
         # Card 2: Character LoRA
         lora_card = Card()
         lora_lay = QVBoxLayout(lora_card)
-        lora_lay.setContentsMargins(16, 14, 16, 14)
-        lora_lay.setSpacing(8)
+        lora_lay.setContentsMargins(14, 11, 14, 11)
+        lora_lay.setSpacing(6)
 
         lora_title = QLabel("2. 角色 LoRA（純檔名）")
         lora_title.setObjectName("CardTitle")
@@ -221,8 +246,8 @@ class MainWindow(QMainWindow):
         # Card 3: Clothing & Extra Accessories
         cloth_card = Card()
         cloth_lay = QVBoxLayout(cloth_card)
-        cloth_lay.setContentsMargins(16, 14, 16, 14)
-        cloth_lay.setSpacing(10)
+        cloth_lay.setContentsMargins(14, 11, 14, 11)
+        cloth_lay.setSpacing(7)
 
         cloth_title = QLabel("3. 衣物顏色與額外絲襪配件")
         cloth_title.setObjectName("CardTitle")
@@ -249,14 +274,14 @@ class MainWindow(QMainWindow):
         self.extra_clothing_selector = PillSelector(
             [
                 ("keep", "保持原樣"),
-                ("none", "移除絲襪標籤"),
+                ("none", "移除絲襪"),
                 ("black thighhighs", "black thighhighs"),
                 ("white thighhighs", "white thighhighs"),
                 ("black pantyhose", "black pantyhose"),
                 ("white pantyhose", "white pantyhose"),
             ],
             default_value="keep",
-            columns=2,
+            columns=3,
         )
         cloth_lay.addWidget(self.extra_clothing_selector)
 
