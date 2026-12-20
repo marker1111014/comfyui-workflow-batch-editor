@@ -1,0 +1,608 @@
+from pathlib import Path
+from typing import Dict, List, Optional, Set
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QDragEnterEvent, QDropEvent
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.config import AppConfig, load_config, save_config
+from core.logger import get_logger
+from core.workflow_processor import (
+    BatchOptions,
+    ScanSummary,
+    WorkflowInfo,
+    execute_batch,
+    preview_workflow,
+    scan_workflows_folder,
+)
+from ui.widgets import (
+    BadgeLabel,
+    Card,
+    DiffPreviewDialog,
+    LogViewerDialog,
+    PillSelector,
+    WorkflowRowWidget,
+)
+
+logger = get_logger("ComfyBatchEditor.UI")
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("ComfyUI 角色工作流批量編輯器")
+        self.resize(1240, 820)
+        self.setMinimumSize(1020, 680)
+        self.setAcceptDrops(True)
+
+        self.config: AppConfig = load_config()
+        self.workflows: List[WorkflowInfo] = []
+        self.excluded_extra: Set[str] = set(self.config.excluded_extra_workflows)
+        self.row_widgets: Dict[str, WorkflowRowWidget] = {}
+
+        self._build_ui()
+        self._restore_state()
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # ── Top Header Bar ──────────────────────────────────────────────
+        header = QFrame()
+        header.setObjectName("HeaderBar")
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(20, 14, 20, 14)
+        header_layout.setSpacing(14)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        title = QLabel("ComfyUI 角色工作流批量編輯器")
+        title.setObjectName("AppTitle")
+        subtitle = QLabel("支援拖放工作流資料夾 · 一鍵替換角色特徵、LoRA、內衣顏色與絲襪配置")
+        subtitle.setObjectName("AppSubtitle")
+        title_col.addWidget(title)
+        title_col.addWidget(subtitle)
+        header_layout.addLayout(title_col)
+
+        header_layout.addStretch(1)
+
+        self.folder_edit = QLineEdit()
+        self.folder_edit.setPlaceholderText("請選擇或拖放包含 .json 工作流的資料夾...")
+        self.folder_edit.setMinimumWidth(340)
+        self.folder_edit.setReadOnly(True)
+        header_layout.addWidget(self.folder_edit)
+
+        pick_btn = QPushButton("選擇資料夾")
+        pick_btn.setObjectName("PrimaryBtn")
+        pick_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        pick_btn.clicked.connect(self._choose_workflow_folder)
+        header_layout.addWidget(pick_btn)
+
+        reload_btn = QPushButton("重新掃描")
+        reload_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        reload_btn.clicked.connect(self._reload_current_folder)
+        header_layout.addWidget(reload_btn)
+
+        log_btn = QPushButton("執行日誌")
+        log_btn.setObjectName("GhostBtn")
+        log_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        log_btn.clicked.connect(self._open_log_viewer)
+        header_layout.addWidget(log_btn)
+
+        root.addWidget(header)
+
+        # ── Main Content Splitter ───────────────────────────────────────
+        body_wrap = QWidget()
+        body_layout = QHBoxLayout(body_wrap)
+        body_layout.setContentsMargins(18, 16, 18, 16)
+        body_layout.setSpacing(16)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(8)
+        body_layout.addWidget(splitter)
+
+        # Left Scrollable Controls
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        left_container = QWidget()
+        left_col = QVBoxLayout(left_container)
+        left_col.setContentsMargins(0, 0, 6, 0)
+        left_col.setSpacing(14)
+
+        # Card 1: Character Traits
+        char_card = Card()
+        char_lay = QVBoxLayout(char_card)
+        char_lay.setContentsMargins(16, 14, 16, 14)
+        char_lay.setSpacing(8)
+
+        char_hdr = QHBoxLayout()
+        char_title = QLabel("1. 角色特徵提示詞")
+        char_title.setObjectName("CardTitle")
+        char_hdr.addWidget(char_title)
+        char_hdr.addStretch(1)
+        self.detected_badge = BadgeLabel("尚未載入", "#1D2233", "#8E97B0", "#2A3147")
+        char_hdr.addWidget(self.detected_badge)
+        char_lay.addLayout(char_hdr)
+
+        old_lbl = QLabel("目前工作流中的角色特徵（自動偵測，也可手動微調）：")
+        old_lbl.setObjectName("FieldLabel")
+        char_lay.addWidget(old_lbl)
+
+        self.old_traits_edit = QPlainTextEdit()
+        self.old_traits_edit.setPlaceholderText("例如：Jeanne Alter, 1girl, solo, long hair, ...")
+        self.old_traits_edit.setFixedHeight(68)
+        char_lay.addWidget(self.old_traits_edit)
+
+        new_lbl = QLabel("替換成的新角色特徵（留空表示不修改角色特徵）：")
+        new_lbl.setObjectName("FieldLabel")
+        char_lay.addWidget(new_lbl)
+
+        self.new_traits_edit = QPlainTextEdit()
+        self.new_traits_edit.setPlaceholderText("貼上新角色的提示詞，例如：Artoria Pendragon, 1girl, solo, blonde hair, green eyes, ...")
+        self.new_traits_edit.setFixedHeight(84)
+        char_lay.addWidget(self.new_traits_edit)
+
+        left_col.addWidget(char_card)
+
+        # Card 2: Character LoRA
+        lora_card = Card()
+        lora_lay = QVBoxLayout(lora_card)
+        lora_lay.setContentsMargins(16, 14, 16, 14)
+        lora_lay.setSpacing(8)
+
+        lora_title = QLabel("2. 角色 LoRA（純檔名）")
+        lora_title.setObjectName("CardTitle")
+        lora_lay.addWidget(lora_title)
+
+        old_lora_lbl = QLabel("目前角色 LoRA（自動偵測，僅替換此節點，不動其他風格 LoRA）：")
+        old_lora_lbl.setObjectName("FieldLabel")
+        lora_lay.addWidget(old_lora_lbl)
+
+        self.old_lora_edit = QLineEdit()
+        self.old_lora_edit.setPlaceholderText("例如：character_Jeanne_Alter_lora.safetensors")
+        lora_lay.addWidget(self.old_lora_edit)
+
+        new_lora_lbl = QLabel("新的角色 LoRA 檔名（留空表示不修改 LoRA）：")
+        new_lora_lbl.setObjectName("FieldLabel")
+        lora_lay.addWidget(new_lora_lbl)
+
+        new_lora_row = QHBoxLayout()
+        new_lora_row.setSpacing(8)
+        self.new_lora_edit = QLineEdit()
+        self.new_lora_edit.setPlaceholderText("例如：character_Saber_lora.safetensors")
+        new_lora_row.addWidget(self.new_lora_edit)
+
+        browse_lora_btn = QPushButton("從檔案挑選")
+        browse_lora_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        browse_lora_btn.clicked.connect(self._browse_lora_file)
+        new_lora_row.addWidget(browse_lora_btn)
+        lora_lay.addLayout(new_lora_row)
+
+        strength_row = QHBoxLayout()
+        self.override_strength_cb = QCheckBox("同時修改 LoRA 強度為：")
+        self.override_strength_cb.setChecked(False)
+        strength_row.addWidget(self.override_strength_cb)
+
+        self.lora_strength_spin = QDoubleSpinBox()
+        self.lora_strength_spin.setRange(-5.0, 5.0)
+        self.lora_strength_spin.setSingleStep(0.05)
+        self.lora_strength_spin.setDecimals(2)
+        self.lora_strength_spin.setValue(1.0)
+        self.lora_strength_spin.setEnabled(False)
+        self.override_strength_cb.toggled.connect(self.lora_strength_spin.setEnabled)
+        strength_row.addWidget(self.lora_strength_spin)
+        strength_row.addStretch(1)
+        lora_lay.addLayout(strength_row)
+
+        left_col.addWidget(lora_card)
+
+        # Card 3: Clothing & Extra Accessories
+        cloth_card = Card()
+        cloth_lay = QVBoxLayout(cloth_card)
+        cloth_lay.setContentsMargins(16, 14, 16, 14)
+        cloth_lay.setSpacing(10)
+
+        cloth_title = QLabel("3. 衣物顏色與額外絲襪配件")
+        cloth_title.setObjectName("CardTitle")
+        cloth_lay.addWidget(cloth_title)
+
+        bra_lbl = QLabel("內衣顏色（自動同步修改 lace bra 與有出現的 lace underwear）：")
+        bra_lbl.setObjectName("FieldLabel")
+        cloth_lay.addWidget(bra_lbl)
+
+        self.clothing_color_selector = PillSelector(
+            [
+                ("keep", "保持原樣"),
+                ("black", "黑色 (Black)"),
+                ("white", "白色 (White)"),
+            ],
+            default_value="keep",
+        )
+        cloth_lay.addWidget(self.clothing_color_selector)
+
+        extra_lbl = QLabel("額外衣物（僅套用到右側已勾選的工作流，會自動取代舊的絲襪標籤）：")
+        extra_lbl.setObjectName("FieldLabel")
+        cloth_lay.addWidget(extra_lbl)
+
+        self.extra_clothing_selector = PillSelector(
+            [
+                ("keep", "保持原樣"),
+                ("none", "移除絲襪標籤"),
+                ("black thighhighs", "black thighhighs"),
+                ("white thighhighs", "white thighhighs"),
+                ("black pantyhose", "black pantyhose"),
+                ("white pantyhose", "white pantyhose"),
+            ],
+            default_value="keep",
+            columns=2,
+        )
+        cloth_lay.addWidget(self.extra_clothing_selector)
+
+        left_col.addWidget(cloth_card)
+        left_col.addStretch(1)
+
+        left_scroll.setWidget(left_container)
+        splitter.addWidget(left_scroll)
+
+        # Right Panel: Workflow List & Exclusion Controls
+        right_card = Card()
+        right_lay = QVBoxLayout(right_card)
+        right_lay.setContentsMargins(16, 14, 16, 14)
+        right_lay.setSpacing(10)
+
+        wf_hdr = QHBoxLayout()
+        wf_title = QLabel("額外衣物套用名單（取消勾選 = 排除 thighhighs / pantyhose）")
+        wf_title.setObjectName("CardTitle")
+        wf_hdr.addWidget(wf_title)
+        wf_hdr.addStretch(1)
+        self.wf_count_badge = BadgeLabel("0 個工作流", "#1D2233", "#9DA6BF", "#2A3147")
+        wf_hdr.addWidget(self.wf_count_badge)
+        right_lay.addLayout(wf_hdr)
+
+        wf_hint = QLabel("提示：即使取消勾選（排除額外衣物），該工作流的角色特徵、LoRA 與內衣顏色仍會一起更新。")
+        wf_hint.setObjectName("HintLabel")
+        wf_hint.setWordWrap(True)
+        right_lay.addWidget(wf_hint)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("搜尋工作流檔名（例如：bra, butt, riding, pov）...")
+        self.search_edit.textChanged.connect(self._filter_workflow_list)
+        filter_row.addWidget(self.search_edit)
+
+        select_all_btn = QPushButton("全選套用")
+        select_all_btn.clicked.connect(lambda: self._set_all_extra(True))
+        filter_row.addWidget(select_all_btn)
+
+        deselect_all_btn = QPushButton("全部排除")
+        deselect_all_btn.clicked.connect(lambda: self._set_all_extra(False))
+        filter_row.addWidget(deselect_all_btn)
+
+        save_preset_btn = QPushButton("記住目前排除")
+        save_preset_btn.setToolTip("將目前的排除名單儲存為預設，下次開啟自動套用")
+        save_preset_btn.clicked.connect(self._save_exclude_preset)
+        filter_row.addWidget(save_preset_btn)
+
+        right_lay.addLayout(filter_row)
+
+        self.wf_list = QListWidget()
+        self.wf_list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
+        right_lay.addWidget(self.wf_list)
+
+        splitter.addWidget(right_card)
+        splitter.setStretchFactor(0, 46)
+        splitter.setStretchFactor(1, 54)
+
+        root.addWidget(body_wrap, 1)
+
+        # ── Bottom Action Bar ───────────────────────────────────────────
+        bottom = QFrame()
+        bottom.setObjectName("BottomBar")
+        bot_lay = QHBoxLayout(bottom)
+        bot_lay.setContentsMargins(20, 12, 20, 12)
+        bot_lay.setSpacing(12)
+
+        self.overwrite_cb = QCheckBox("直接覆寫原檔案（自動備份至 _backup）")
+        self.overwrite_cb.toggled.connect(self._on_output_mode_toggled)
+        bot_lay.addWidget(self.overwrite_cb)
+
+        self.out_dir_edit = QLineEdit()
+        self.out_dir_edit.setPlaceholderText("輸出新資料夾路徑（保持 01bra_lace.json 原檔名）...")
+        self.out_dir_edit.setMinimumWidth(260)
+        bot_lay.addWidget(self.out_dir_edit, 1)
+
+        self.pick_out_btn = QPushButton("選擇輸出位置")
+        self.pick_out_btn.clicked.connect(self._choose_output_folder)
+        bot_lay.addWidget(self.pick_out_btn)
+
+        preview_first_btn = QPushButton("預覽首個差異")
+        preview_first_btn.clicked.connect(self._preview_first_workflow)
+        bot_lay.addWidget(preview_first_btn)
+
+        self.apply_btn = QPushButton("開始批量套用")
+        self.apply_btn.setObjectName("PrimaryBtn")
+        self.apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.apply_btn.clicked.connect(self._run_batch)
+        bot_lay.addWidget(self.apply_btn)
+
+        root.addWidget(bottom)
+
+    def _restore_state(self) -> None:
+        if self.config.output_mode == "overwrite":
+            self.overwrite_cb.setChecked(True)
+        else:
+            self.overwrite_cb.setChecked(False)
+        self._on_output_mode_toggled(self.overwrite_cb.isChecked())
+
+        if self.config.last_output_dir:
+            self.out_dir_edit.setText(self.config.last_output_dir)
+
+        if self.config.last_workflow_dir and Path(self.config.last_workflow_dir).is_dir():
+            self._load_folder(Path(self.config.last_workflow_dir))
+
+    # ── Drag & Drop ─────────────────────────────────────────────────────
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                p = Path(url.toLocalFile())
+                if p.is_dir():
+                    event.acceptProposedAction()
+                    return
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        for url in event.mimeData().urls():
+            p = Path(url.toLocalFile())
+            if p.is_dir():
+                self._load_folder(p)
+                break
+
+    # ── Folder & File Actions ───────────────────────────────────────────
+    def _choose_workflow_folder(self) -> None:
+        start = self.config.last_workflow_dir or str(Path.home())
+        folder = QFileDialog.getExistingDirectory(self, "選擇 ComfyUI 工作流資料夾", start)
+        if folder:
+            self._load_folder(Path(folder))
+
+    def _reload_current_folder(self) -> None:
+        current = self.folder_edit.text().strip()
+        if current:
+            self._load_folder(Path(current))
+
+    def _load_folder(self, folder: Path) -> None:
+        self.folder_edit.setText(str(folder))
+        self.config.last_workflow_dir = str(folder)
+        if not self.out_dir_edit.text().strip():
+            suggested = folder.parent / f"{folder.name}_updated"
+            self.out_dir_edit.setText(str(suggested))
+        save_config(self.config)
+
+        summary: ScanSummary = scan_workflows_folder(folder)
+        self.workflows = summary.workflows
+
+        if summary.detected_traits:
+            self.old_traits_edit.setPlainText(summary.detected_traits)
+        if summary.detected_lora:
+            self.old_lora_edit.setText(summary.detected_lora)
+            self.lora_strength_spin.setValue(summary.detected_lora_strength)
+
+        color_map = {"black": "黑色 (Black)", "white": "白色 (White)", "unknown": "未知"}
+        self.detected_badge.setText(
+            f"已掃描 {len(self.workflows)} 個 · 內衣: {color_map.get(summary.detected_bra_color, '未知')}"
+        )
+
+        self._populate_workflow_list()
+
+        if summary.errors:
+            QMessageBox.warning(
+                self,
+                "部分檔案解析失敗",
+                f"有 {len(summary.errors)} 個檔案讀取失敗，詳細請查看執行日誌。\n"
+                + "\n".join(summary.errors[:5]),
+            )
+
+    def _populate_workflow_list(self) -> None:
+        self.wf_list.clear()
+        self.row_widgets.clear()
+
+        for wf in self.workflows:
+            apply_extra = wf.filename not in self.excluded_extra
+            row_widget = WorkflowRowWidget(wf, apply_extra=apply_extra)
+            row_widget.toggled_apply_extra.connect(self._on_row_toggled)
+            row_widget.preview_requested.connect(self._preview_single_workflow)
+
+            item = QListWidgetItem(self.wf_list)
+            item.setSizeHint(row_widget.sizeHint())
+            item.setData(Qt.ItemDataRole.UserRole, wf.filename)
+            self.wf_list.addItem(item)
+            self.wf_list.setItemWidget(item, row_widget)
+            self.row_widgets[wf.filename] = row_widget
+
+        self._filter_workflow_list(self.search_edit.text())
+        self._update_wf_count_badge()
+
+    def _filter_workflow_list(self, text: str) -> None:
+        query = text.strip().lower()
+        for i in range(self.wf_list.count()):
+            item = self.wf_list.item(i)
+            fname = str(item.data(Qt.ItemDataRole.UserRole)).lower()
+            item.setHidden(bool(query) and query not in fname)
+
+    def _on_row_toggled(self, filename: str, apply_extra: bool) -> None:
+        if apply_extra:
+            self.excluded_extra.discard(filename)
+        else:
+            self.excluded_extra.add(filename)
+        self._update_wf_count_badge()
+
+    def _set_all_extra(self, apply_extra: bool) -> None:
+        for fname, widget in self.row_widgets.items():
+            # Only affect currently visible items if searching, or all if search is empty
+            widget.set_apply_extra(apply_extra)
+            if apply_extra:
+                self.excluded_extra.discard(fname)
+            else:
+                self.excluded_extra.add(fname)
+        self._update_wf_count_badge()
+
+    def _save_exclude_preset(self) -> None:
+        self.config.excluded_extra_workflows = sorted(self.excluded_extra)
+        save_config(self.config)
+        logger.info("Saved %d excluded workflows to config", len(self.excluded_extra))
+        QMessageBox.information(
+            self,
+            "已記住排除名單",
+            f"已將目前的 {len(self.excluded_extra)} 個排除工作流儲存為預設。",
+        )
+
+    def _update_wf_count_badge(self) -> None:
+        total = len(self.workflows)
+        excluded = sum(1 for w in self.workflows if w.filename in self.excluded_extra)
+        applied = total - excluded
+        self.wf_count_badge.setText(f"共 {total} 個 · 套用 {applied} · 排除 {excluded}")
+
+    def _browse_lora_file(self) -> None:
+        start = self.config.last_loras_dir or str(Path.home())
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "選擇角色 LoRA (.safetensors)",
+            start,
+            "Safetensors (*.safetensors);;All Files (*)",
+        )
+        if file_path:
+            p = Path(file_path)
+            self.config.last_loras_dir = str(p.parent)
+            save_config(self.config)
+            # User stores LoRAs directly under loras/ root, so use pure filename
+            self.new_lora_edit.setText(p.name)
+
+    def _choose_output_folder(self) -> None:
+        start = self.out_dir_edit.text().strip() or self.config.last_workflow_dir or str(Path.home())
+        folder = QFileDialog.getExistingDirectory(self, "選擇輸出資料夾", start)
+        if folder:
+            self.out_dir_edit.setText(folder)
+            self.config.last_output_dir = folder
+            save_config(self.config)
+
+    def _on_output_mode_toggled(self, overwrite: bool) -> None:
+        self.out_dir_edit.setEnabled(not overwrite)
+        self.pick_out_btn.setEnabled(not overwrite)
+        self.config.output_mode = "overwrite" if overwrite else "new_folder"
+        save_config(self.config)
+
+    def _build_options(self) -> BatchOptions:
+        overwrite = self.overwrite_cb.isChecked()
+        out_dir_text = self.out_dir_edit.text().strip()
+        out_dir = Path(out_dir_text) if out_dir_text else None
+        strength = self.lora_strength_spin.value() if self.override_strength_cb.isChecked() else None
+
+        return BatchOptions(
+            old_traits=self.old_traits_edit.toPlainText().strip(),
+            new_traits=self.new_traits_edit.toPlainText().strip(),
+            old_lora=self.old_lora_edit.text().strip(),
+            new_lora=self.new_lora_edit.text().strip(),
+            lora_strength=strength,
+            clothing_color=self.clothing_color_selector.value(),
+            extra_clothing=self.extra_clothing_selector.value(),
+            excluded_extra_filenames=set(self.excluded_extra),
+            output_mode="overwrite" if overwrite else "new_folder",
+            output_dir=out_dir,
+            create_backup=True,
+        )
+
+    def _preview_single_workflow(self, filename: str) -> None:
+        wf = next((w for w in self.workflows if w.filename == filename), None)
+        if not wf or wf.parse_error:
+            return
+        try:
+            diff = preview_workflow(wf.path, self._build_options())
+            dlg = DiffPreviewDialog(diff, self)
+            dlg.exec()
+        except Exception as exc:
+            logger.exception("Preview failed for %s", filename)
+            QMessageBox.critical(self, "預覽失敗", str(exc))
+
+    def _preview_first_workflow(self) -> None:
+        valid = [w for w in self.workflows if not w.parse_error]
+        if not valid:
+            QMessageBox.information(self, "提示", "請先載入包含有效工作流的資料夾。")
+            return
+        self._preview_single_workflow(valid[0].filename)
+
+    def _run_batch(self) -> None:
+        if not self.workflows:
+            QMessageBox.information(self, "提示", "請先選擇工作流資料夾。")
+            return
+
+        options = self._build_options()
+        if options.output_mode == "new_folder" and not options.output_dir:
+            QMessageBox.warning(self, "缺少輸出資料夾", "請指定輸出的新資料夾路徑，或勾選直接覆寫原檔案。")
+            return
+
+        if options.output_mode == "overwrite":
+            reply = QMessageBox.question(
+                self,
+                "確認覆寫原檔案",
+                f"即將直接更新 {len(self.workflows)} 個工作流檔案（原檔會自動備份到 _backup 資料夾）。\n確定要繼續嗎？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        # Save current excluded list & output dir to config
+        self.config.excluded_extra_workflows = sorted(self.excluded_extra)
+        if options.output_dir:
+            self.config.last_output_dir = str(options.output_dir)
+        save_config(self.config)
+
+        try:
+            result = execute_batch(self.workflows, options)
+        except Exception as exc:
+            logger.exception("Batch execution failed")
+            QMessageBox.critical(self, "執行失敗", f"批量處理發生錯誤：{exc}\n\n請打開「執行日誌」複製詳細記錄。")
+            return
+
+        msg = (
+            f"已完成批量更新！\n\n"
+            f"• 成功更新：{result.updated_files} / {result.total_files} 個工作流\n"
+            f"• 排除額外衣物：{result.excluded_extra_count} 個工作流\n"
+        )
+        if options.output_mode == "new_folder" and options.output_dir:
+            msg += f"• 輸出位置：{options.output_dir}\n"
+        else:
+            msg += "• 原檔案已備份至 _backup 資料夾\n"
+
+        if result.skipped_errors:
+            msg += f"\n有 {len(result.skipped_errors)} 個檔案發生錯誤（詳見執行日誌）。"
+
+        QMessageBox.information(self, "批量更新完成", msg)
+
+        # Refresh if overwritten so UI reflects new state
+        if options.output_mode == "overwrite":
+            self._reload_current_folder()
+
+    def _open_log_viewer(self) -> None:
+        dlg = LogViewerDialog(self)
+        dlg.exec()

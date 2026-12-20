@@ -1,0 +1,133 @@
+import json
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from core.workflow_processor import (
+    BatchOptions,
+    execute_batch,
+    scan_workflows_folder,
+)
+
+ZIP_PATH = Path(
+    "/home/antigravity/upload/7cbb93a0-6e31-4ea7-bf94-2d33e770be95/新增資料夾_(2).zip"
+)
+
+
+@pytest.fixture
+def real_workflows_dir(tmp_path: Path) -> Path:
+    assert ZIP_PATH.exists(), f"Missing test zip: {ZIP_PATH}"
+    out = tmp_path / "workflows"
+    out.mkdir()
+    with zipfile.ZipFile(ZIP_PATH, "r") as z:
+        for info in z.infolist():
+            if info.filename.endswith(".json"):
+                fname = Path(info.filename).name
+                (out / fname).write_bytes(z.read(info.filename))
+    return out
+
+
+def test_scan_42_real_workflows(real_workflows_dir: Path) -> None:
+    summary = scan_workflows_folder(real_workflows_dir)
+    assert len(summary.workflows) == 42
+    assert summary.errors == []
+    assert (
+        summary.detected_traits
+        == "Jeanne Alter, 1girl, solo, long hair, very long hair, white hair, ahoge, yellow eyes, large breasts"
+    )
+    assert summary.detected_lora == "character_Jeanne_Alter_lora.safetensors"
+    assert summary.detected_lora_strength == 1.0
+    assert summary.detected_bra_color == "black"
+
+    underwear_files = sorted(w.filename for w in summary.workflows if w.has_underwear)
+    assert underwear_files == [
+        "02back.json",
+        "03butt.json",
+        "04butt_grab.json",
+        "05buttjob.json",
+        "06buttjob_2.json",
+    ]
+
+
+def test_batch_update_and_sequential_reedit(
+    real_workflows_dir: Path, tmp_path: Path
+) -> None:
+    summary = scan_workflows_folder(real_workflows_dir)
+    out_dir = tmp_path / "saber_out"
+    excluded = {"01bra_lace.json", "14blowjob_side.json"}
+
+    new_traits = "Artoria Pendragon, 1girl, solo, blonde hair, ahoge, green eyes, medium breasts"
+    opts = BatchOptions(
+        old_traits=summary.detected_traits,
+        new_traits=new_traits,
+        old_lora=summary.detected_lora,
+        new_lora="character_Saber_lora.safetensors",
+        lora_strength=0.85,
+        clothing_color="white",
+        extra_clothing="black thighhighs",
+        excluded_extra_filenames=excluded,
+        output_mode="new_folder",
+        output_dir=out_dir,
+    )
+
+    res = execute_batch(summary.workflows, opts)
+    assert res.total_files == 42
+    assert res.updated_files == 42
+    assert res.excluded_extra_count == 2
+    assert res.skipped_errors == []
+
+    # Verify all 42 filenames preserved
+    out_files = sorted(p.name for p in out_dir.glob("*.json"))
+    orig_files = sorted(p.name for p in real_workflows_dir.glob("*.json"))
+    assert out_files == orig_files
+
+    # Check excluded file: traits, lora, white lace bra updated, NO black thighhighs
+    d01 = json.loads((out_dir / "01bra_lace.json").read_text(encoding="utf-8"))
+    pos01 = [n for n in d01["nodes"] if n["id"] == 11][0]["widgets_values"][0]
+    assert pos01.startswith(new_traits)
+    assert "white lace bra" in pos01
+    assert "black lace bra" not in pos01
+    assert "black thighhighs" not in pos01
+    assert "lace underwear" not in pos01
+
+    # Check non-excluded file with underwear: 02back.json
+    d02 = json.loads((out_dir / "02back.json").read_text(encoding="utf-8"))
+    pos02 = [n for n in d02["nodes"] if n["id"] == 11][0]["widgets_values"][0]
+    assert pos02.startswith(f"{new_traits}, black thighhighs, white lace bra")
+    assert "white lace underwear" in pos02
+    assert "black lace underwear" not in pos02
+
+    # Verify LoRA node 63 updated, other LoRAs untouched
+    loras02 = {n["id"]: n["widgets_values"] for n in d02["nodes"] if n["type"] == "LoraLoaderModelOnly"}
+    assert loras02[63] == ["character_Saber_lora.safetensors", 0.85]
+    assert loras02[59] == ["Z3ZZ4-000036.safetensors", 0.8]
+    assert loras02[61] == ["Dark_Slider_Anima.safetensors", -1.5]
+    assert loras02[62] == ["anima-base-1-light-concepts-v31.safetensors", 1]
+
+    # Sequential 2nd edit: rescan out_dir, switch extra to white pantyhose & color to black
+    summary2 = scan_workflows_folder(out_dir)
+    assert summary2.detected_traits == new_traits
+    assert summary2.detected_lora == "character_Saber_lora.safetensors"
+
+    opts2 = BatchOptions(
+        old_traits=summary2.detected_traits,
+        new_traits="Scathach, 1girl, solo, purple hair, red eyes, large breasts",
+        old_lora=summary2.detected_lora,
+        new_lora="character_Scathach_lora.safetensors",
+        clothing_color="black",
+        extra_clothing="white pantyhose",
+        excluded_extra_filenames=excluded,
+        output_mode="overwrite",
+        create_backup=True,
+    )
+    res2 = execute_batch(summary2.workflows, opts2)
+    assert res2.updated_files == 42
+    assert (out_dir / "_backup" / "02back.json").exists()
+
+    d02_after = json.loads((out_dir / "02back.json").read_text(encoding="utf-8"))
+    pos02_after = [n for n in d02_after["nodes"] if n["id"] == 11][0]["widgets_values"][0]
+    assert "white pantyhose" in pos02_after
+    assert "black thighhighs" not in pos02_after
+    assert "black lace bra" in pos02_after
+    assert "black lace underwear" in pos02_after

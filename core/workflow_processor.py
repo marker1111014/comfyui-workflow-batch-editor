@@ -1,0 +1,546 @@
+import copy
+import json
+import re
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from core.logger import get_logger
+
+logger = get_logger("ComfyBatchEditor.Processor")
+
+EXTRA_CLOTHING_OPTIONS = [
+    "black thighhighs",
+    "white thighhighs",
+    "black pantyhose",
+    "white pantyhose",
+]
+
+EXTRA_CLOTHING_SET = {t.lower() for t in EXTRA_CLOTHING_OPTIONS}
+
+
+@dataclass
+class WorkflowInfo:
+    path: Path
+    filename: str
+    positive_prompt: str
+    positive_node_id: Optional[int]
+    lora_name: str
+    lora_strength: float
+    lora_node_id: Optional[int]
+    has_bra: bool
+    has_underwear: bool
+    bra_color: str  # "black", "white", "unknown"
+    current_extra_clothing: List[str] = field(default_factory=list)
+    parse_error: Optional[str] = None
+
+
+@dataclass
+class ScanSummary:
+    workflows: List[WorkflowInfo]
+    detected_traits: str
+    detected_lora: str
+    detected_lora_strength: float
+    detected_bra_color: str
+    errors: List[str] = field(default_factory=list)
+
+
+@dataclass
+class BatchOptions:
+    old_traits: str
+    new_traits: str
+    old_lora: str
+    new_lora: str
+    lora_strength: Optional[float] = None  # None = keep existing strength
+    clothing_color: str = "keep"  # "keep", "black", "white"
+    extra_clothing: str = "keep"  # "keep", "none", or one of EXTRA_CLOTHING_OPTIONS
+    excluded_extra_filenames: Set[str] = field(default_factory=set)
+    output_mode: str = "new_folder"  # "new_folder" or "overwrite"
+    output_dir: Optional[Path] = None
+    create_backup: bool = True
+
+
+@dataclass
+class WorkflowDiff:
+    filename: str
+    old_prompt: str
+    new_prompt: str
+    old_lora: str
+    new_lora: str
+    old_strength: float
+    new_strength: float
+    excluded_extra: bool
+    prompt_changed: bool
+    lora_changed: bool
+
+
+@dataclass
+class BatchResult:
+    total_files: int
+    updated_files: int
+    excluded_extra_count: int
+    skipped_errors: List[str] = field(default_factory=list)
+    output_paths: List[Path] = field(default_factory=list)
+
+
+def _split_tags(prompt: str) -> List[str]:
+    return [t.strip() for t in prompt.split(",") if t.strip()]
+
+
+def _join_tags(tags: List[str]) -> str:
+    return ", ".join(tags)
+
+
+def _find_positive_prompt_node(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list):
+        return None
+
+    # Prefer CLIPTextEncode whose title mentions Positive
+    for node in nodes:
+        if node.get("type") == "CLIPTextEncode":
+            title = str(node.get("title") or "").lower()
+            if "positive" in title:
+                return node
+
+    # Fallback: node ID 11 if it's CLIPTextEncode
+    for node in nodes:
+        if node.get("id") == 11 and node.get("type") == "CLIPTextEncode":
+            return node
+
+    # Fallback: first CLIPTextEncode that isn't Negative
+    for node in nodes:
+        if node.get("type") == "CLIPTextEncode":
+            title = str(node.get("title") or "").lower()
+            if "negative" not in title:
+                return node
+
+    return None
+
+
+def _find_character_lora_node(
+    data: Dict[str, Any], target_lora_name: str = ""
+) -> Optional[Dict[str, Any]]:
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list):
+        return None
+
+    lora_types = {"LoraLoaderModelOnly", "LoraLoader"}
+    lora_nodes = [n for n in nodes if n.get("type") in lora_types]
+    if not lora_nodes:
+        return None
+
+    # 1. Exact match on target_lora_name
+    if target_lora_name:
+        target_lower = target_lora_name.strip().lower()
+        for node in lora_nodes:
+            vals = node.get("widgets_values") or []
+            if vals and str(vals[0]).strip().lower() == target_lower:
+                return node
+
+    # 2. Match node ID 63 if present
+    for node in lora_nodes:
+        if node.get("id") == 63:
+            return node
+
+    # 3. Match a LoRA starting with "character_"
+    for node in lora_nodes:
+        vals = node.get("widgets_values") or []
+        if vals and "character_" in str(vals[0]).lower():
+            return node
+
+    # 4. Fallback to last LoRA node in the chain
+    return lora_nodes[-1]
+
+
+def _detect_bra_color(tags: List[str]) -> Tuple[bool, bool, str]:
+    lower_tags = [t.lower() for t in tags]
+    has_bra = any("lace bra" in t for t in lower_tags)
+    has_underwear = any("lace underwear" in t for t in lower_tags)
+    bra_color = "unknown"
+    for t in lower_tags:
+        if t == "black lace bra":
+            bra_color = "black"
+            break
+        if t == "white lace bra":
+            bra_color = "white"
+            break
+    return has_bra, has_underwear, bra_color
+
+
+def _extract_candidate_traits(prompt: str) -> str:
+    """Extract character traits before clothing tags, stripping any extra clothing."""
+    tags = _split_tags(prompt)
+    result: List[str] = []
+    for tag in tags:
+        low = tag.lower()
+        if low in ("black lace bra", "white lace bra", "lace bra"):
+            break
+        if low in EXTRA_CLOTHING_SET:
+            continue
+        result.append(tag)
+    return _join_tags(result)
+
+
+def scan_workflows_folder(folder: Path) -> ScanSummary:
+    logger.info("Scanning workflow folder: %s", folder)
+    workflows: List[WorkflowInfo] = []
+    errors: List[str] = []
+
+    if not folder.exists() or not folder.is_dir():
+        msg = f"資料夾不存在: {folder}"
+        logger.error(msg)
+        return ScanSummary(
+            workflows=[],
+            detected_traits="",
+            detected_lora="",
+            detected_lora_strength=1.0,
+            detected_bra_color="unknown",
+            errors=[msg],
+        )
+
+    json_files = sorted(folder.glob("*.json"))
+    logger.info("Found %d .json files in %s", len(json_files), folder)
+
+    for file_path in json_files:
+        try:
+            raw = file_path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+            pos_node = _find_positive_prompt_node(data)
+            pos_prompt = ""
+            pos_id = None
+            if pos_node and isinstance(pos_node.get("widgets_values"), list) and pos_node["widgets_values"]:
+                pos_prompt = str(pos_node["widgets_values"][0])
+                pos_id = pos_node.get("id")
+
+            lora_node = _find_character_lora_node(data)
+            lora_name = ""
+            lora_strength = 1.0
+            lora_id = None
+            if lora_node and isinstance(lora_node.get("widgets_values"), list):
+                vals = lora_node["widgets_values"]
+                if len(vals) >= 1:
+                    lora_name = str(vals[0])
+                if len(vals) >= 2:
+                    try:
+                        lora_strength = float(vals[1])
+                    except (TypeError, ValueError):
+                        lora_strength = 1.0
+                lora_id = lora_node.get("id")
+
+            tags = _split_tags(pos_prompt)
+            has_bra, has_underwear, bra_color = _detect_bra_color(tags)
+            extra_found = [t for t in tags if t.lower() in EXTRA_CLOTHING_SET]
+
+            workflows.append(
+                WorkflowInfo(
+                    path=file_path,
+                    filename=file_path.name,
+                    positive_prompt=pos_prompt,
+                    positive_node_id=pos_id,
+                    lora_name=lora_name,
+                    lora_strength=lora_strength,
+                    lora_node_id=lora_id,
+                    has_bra=has_bra,
+                    has_underwear=has_underwear,
+                    bra_color=bra_color,
+                    current_extra_clothing=extra_found,
+                )
+            )
+        except Exception as exc:
+            err = f"{file_path.name}: {exc}"
+            logger.exception("Failed to parse workflow %s", file_path)
+            errors.append(err)
+            workflows.append(
+                WorkflowInfo(
+                    path=file_path,
+                    filename=file_path.name,
+                    positive_prompt="",
+                    positive_node_id=None,
+                    lora_name="",
+                    lora_strength=1.0,
+                    lora_node_id=None,
+                    has_bra=False,
+                    has_underwear=False,
+                    bra_color="unknown",
+                    parse_error=str(exc),
+                )
+            )
+
+    valid = [w for w in workflows if not w.parse_error]
+    detected_traits = ""
+    detected_lora = ""
+    detected_strength = 1.0
+    detected_bra_color = "unknown"
+
+    if valid:
+        # Most common candidate traits
+        trait_counts: Dict[str, int] = {}
+        lora_counts: Dict[str, int] = {}
+        color_counts: Dict[str, int] = {}
+        for w in valid:
+            cand = _extract_candidate_traits(w.positive_prompt)
+            if cand:
+                trait_counts[cand] = trait_counts.get(cand, 0) + 1
+            if w.lora_name:
+                lora_counts[w.lora_name] = lora_counts.get(w.lora_name, 0) + 1
+            if w.bra_color != "unknown":
+                color_counts[w.bra_color] = color_counts.get(w.bra_color, 0) + 1
+
+        if trait_counts:
+            detected_traits = max(trait_counts, key=lambda k: trait_counts[k])
+        if lora_counts:
+            detected_lora = max(lora_counts, key=lambda k: lora_counts[k])
+            for w in valid:
+                if w.lora_name == detected_lora:
+                    detected_strength = w.lora_strength
+                    break
+        if color_counts:
+            detected_bra_color = max(color_counts, key=lambda k: color_counts[k])
+
+    logger.info(
+        "Scan complete: %d valid, %d errors | detected_lora=%s | detected_bra_color=%s",
+        len(valid),
+        len(errors),
+        detected_lora,
+        detected_bra_color,
+    )
+    return ScanSummary(
+        workflows=workflows,
+        detected_traits=detected_traits,
+        detected_lora=detected_lora,
+        detected_lora_strength=detected_strength,
+        detected_bra_color=detected_bra_color,
+        errors=errors,
+    )
+
+
+def transform_prompt(
+    prompt: str,
+    old_traits: str,
+    new_traits: str,
+    clothing_color: str,
+    extra_clothing: str,
+    exclude_extra: bool,
+) -> str:
+    """Transform a single ComfyUI positive prompt according to user options."""
+    tags = _split_tags(prompt)
+    old_tags = _split_tags(old_traits) if old_traits.strip() else []
+    new_tags = _split_tags(new_traits) if new_traits.strip() else []
+
+    # 1. Replace character traits
+    replaced_traits_end_idx: Optional[int] = None
+    if old_tags and new_tags:
+        n = len(old_tags)
+        old_lower = [t.lower() for t in old_tags]
+        tags_lower = [t.lower() for t in tags]
+        for i in range(len(tags) - n + 1):
+            if tags_lower[i : i + n] == old_lower:
+                tags = tags[:i] + new_tags + tags[i + n :]
+                replaced_traits_end_idx = i + len(new_tags)
+                break
+        else:
+            # Fallback: try raw substring replacement if exact tag sequence didn't match
+            if old_traits.strip() in prompt:
+                prompt_sub = prompt.replace(old_traits.strip(), new_traits.strip(), 1)
+                tags = _split_tags(prompt_sub)
+    elif new_tags and not old_tags:
+        # If user didn't specify old_traits, replace everything before lace bra
+        bra_idx = next(
+            (i for i, t in enumerate(tags) if t.lower() in ("black lace bra", "white lace bra", "lace bra")),
+            None,
+        )
+        if bra_idx is not None:
+            preserved_extra = [t for t in tags[:bra_idx] if t.lower() in EXTRA_CLOTHING_SET]
+            tags = new_tags + preserved_extra + tags[bra_idx:]
+            replaced_traits_end_idx = len(new_tags)
+
+    # 2. Update clothing color (lace bra & lace underwear separately)
+    if clothing_color in ("black", "white"):
+        updated_tags: List[str] = []
+        for t in tags:
+            low = t.lower()
+            if low in ("black lace bra", "white lace bra", "lace bra"):
+                updated_tags.append(f"{clothing_color} lace bra")
+            elif low in ("black lace underwear", "white lace underwear", "lace underwear"):
+                updated_tags.append(f"{clothing_color} lace underwear")
+            else:
+                updated_tags.append(t)
+        tags = updated_tags
+
+    # 3. Update extra clothing (only if NOT excluded)
+    if not exclude_extra and extra_clothing != "keep":
+        # Remove any existing extra clothing tags to prevent duplicates
+        cleaned_tags = [t for t in tags if t.lower() not in EXTRA_CLOTHING_SET]
+
+        if extra_clothing != "none" and extra_clothing.strip():
+            # Insert right before lace bra if present, else right after character traits
+            insert_idx = next(
+                (
+                    i
+                    for i, t in enumerate(cleaned_tags)
+                    if t.lower() in ("black lace bra", "white lace bra", "lace bra")
+                ),
+                None,
+            )
+            if insert_idx is None:
+                if replaced_traits_end_idx is not None:
+                    insert_idx = min(replaced_traits_end_idx, len(cleaned_tags))
+                elif new_tags:
+                    insert_idx = min(len(new_tags), len(cleaned_tags))
+                elif old_tags:
+                    insert_idx = min(len(old_tags), len(cleaned_tags))
+                else:
+                    insert_idx = len(cleaned_tags)
+            cleaned_tags.insert(insert_idx, extra_clothing.strip())
+
+        tags = cleaned_tags
+
+    return _join_tags(tags)
+
+
+def apply_to_workflow_data(
+    data: Dict[str, Any],
+    filename: str,
+    options: BatchOptions,
+) -> Tuple[Dict[str, Any], WorkflowDiff]:
+    new_data = copy.deepcopy(data)
+    exclude_extra = filename in options.excluded_extra_filenames
+
+    pos_node = _find_positive_prompt_node(new_data)
+    old_prompt = ""
+    new_prompt = ""
+    if pos_node and isinstance(pos_node.get("widgets_values"), list) and pos_node["widgets_values"]:
+        old_prompt = str(pos_node["widgets_values"][0])
+        new_prompt = transform_prompt(
+            old_prompt,
+            old_traits=options.old_traits,
+            new_traits=options.new_traits,
+            clothing_color=options.clothing_color,
+            extra_clothing=options.extra_clothing,
+            exclude_extra=exclude_extra,
+        )
+        pos_node["widgets_values"][0] = new_prompt
+
+    lora_node = _find_character_lora_node(new_data, options.old_lora)
+    old_lora = ""
+    new_lora = ""
+    old_strength = 1.0
+    new_strength = 1.0
+    if lora_node and isinstance(lora_node.get("widgets_values"), list) and lora_node["widgets_values"]:
+        vals = lora_node["widgets_values"]
+        old_lora = str(vals[0])
+        new_lora = options.new_lora.strip() if options.new_lora.strip() else old_lora
+        vals[0] = new_lora
+
+        if len(vals) >= 2:
+            try:
+                old_strength = float(vals[1])
+            except (TypeError, ValueError):
+                old_strength = 1.0
+            if options.lora_strength is not None:
+                new_strength = float(options.lora_strength)
+                # Keep clean int if whole number like 1
+                vals[1] = int(new_strength) if new_strength.is_integer() else new_strength
+            else:
+                new_strength = old_strength
+
+    diff = WorkflowDiff(
+        filename=filename,
+        old_prompt=old_prompt,
+        new_prompt=new_prompt,
+        old_lora=old_lora,
+        new_lora=new_lora,
+        old_strength=old_strength,
+        new_strength=new_strength,
+        excluded_extra=exclude_extra,
+        prompt_changed=(old_prompt != new_prompt),
+        lora_changed=(old_lora != new_lora or old_strength != new_strength),
+    )
+    return new_data, diff
+
+
+def preview_workflow(file_path: Path, options: BatchOptions) -> WorkflowDiff:
+    data = json.loads(file_path.read_text(encoding="utf-8"))
+    _, diff = apply_to_workflow_data(data, file_path.name, options)
+    return diff
+
+
+def execute_batch(workflows: List[WorkflowInfo], options: BatchOptions) -> BatchResult:
+    logger.info(
+        "Starting batch update: %d workflows | mode=%s | clothing_color=%s | extra=%s | excluded=%d",
+        len(workflows),
+        options.output_mode,
+        options.clothing_color,
+        options.extra_clothing,
+        len(options.excluded_extra_filenames),
+    )
+
+    if options.output_mode == "new_folder":
+        if options.output_dir is None:
+            raise ValueError("選擇另存新資料夾時必須指定輸出路徑")
+        options.output_dir.mkdir(parents=True, exist_ok=True)
+        logger.info("Output directory: %s", options.output_dir)
+
+    updated = 0
+    excluded_count = 0
+    errors: List[str] = []
+    output_paths: List[Path] = []
+
+    for wf in workflows:
+        if wf.parse_error:
+            errors.append(f"{wf.filename}: 原始檔案解析失敗 ({wf.parse_error})")
+            continue
+
+        try:
+            raw = wf.path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+            new_data, diff = apply_to_workflow_data(data, wf.filename, options)
+
+            if diff.excluded_extra:
+                excluded_count += 1
+
+            if options.output_mode == "new_folder":
+                assert options.output_dir is not None
+                out_path = options.output_dir / wf.filename
+            else:
+                out_path = wf.path
+                if options.create_backup:
+                    backup_dir = wf.path.parent / "_backup"
+                    backup_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(wf.path, backup_dir / wf.filename)
+
+            out_path.write_text(
+                json.dumps(new_data, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            output_paths.append(out_path)
+            updated += 1
+            logger.info(
+                "Updated %s | excluded_extra=%s | lora=%s->%s | prompt_changed=%s",
+                wf.filename,
+                diff.excluded_extra,
+                diff.old_lora,
+                diff.new_lora,
+                diff.prompt_changed,
+            )
+        except Exception as exc:
+            err = f"{wf.filename}: {exc}"
+            logger.exception("Failed to update %s", wf.filename)
+            errors.append(err)
+
+    logger.info(
+        "Batch complete: updated=%d/%d | excluded_extra=%d | errors=%d",
+        updated,
+        len(workflows),
+        excluded_count,
+        len(errors),
+    )
+    return BatchResult(
+        total_files=len(workflows),
+        updated_files=updated,
+        excluded_extra_count=excluded_count,
+        skipped_errors=errors,
+        output_paths=output_paths,
+    )

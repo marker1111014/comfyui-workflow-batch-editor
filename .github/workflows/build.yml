@@ -1,0 +1,75 @@
+name: Build & Release Cross-Platform
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies & build Windows exe
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pyinstaller --noconfirm --clean --onefile --windowed --name ComfyBatchEditor main.py
+          mkdir release-win
+          Copy-Item dist\ComfyBatchEditor.exe release-win\
+          Copy-Item README.md release-win\
+          Compress-Archive -Path release-win\* -DestinationPath ComfyBatchEditor-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ComfyBatchEditor-Windows-x64
+          path: ComfyBatchEditor-Windows-x64.zip
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies & build Linux binary
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pyinstaller --noconfirm --clean --onefile --windowed --name ComfyBatchEditor main.py
+          mkdir -p release-linux
+          cp dist/ComfyBatchEditor release-linux/
+          cp README.md release-linux/
+          chmod +x release-linux/ComfyBatchEditor
+          (cd release-linux && zip -r ../ComfyBatchEditor-Linux-x64.zip .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ComfyBatchEditor-Linux-x64
+          path: ComfyBatchEditor-Linux-x64.zip
+
+  release:
+    needs: [ build-windows, build-linux ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            artifacts/ComfyBatchEditor-Windows-x64.zip \
+            artifacts/ComfyBatchEditor-Linux-x64.zip \
+            --repo "${{ github.repository }}" \
+            --title "ComfyBatchEditor ${{ github.ref_name }}" \
+            --generate-notes
