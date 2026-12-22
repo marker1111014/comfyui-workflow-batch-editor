@@ -2,7 +2,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
@@ -12,17 +12,27 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
     QDoubleSpinBox,
+    QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from core.logger import get_log_file_path, get_recent_logs
-from core.workflow_processor import LoraSlotInfo, WorkflowDiff, WorkflowInfo
+from core.workflow_processor import (
+    EditableNodeInfo,
+    LoraSlotInfo,
+    NodeOverride,
+    WorkflowDiff,
+    WorkflowInfo,
+)
 
 
 class Card(QFrame):
@@ -253,11 +263,185 @@ class LoraStrengthRowWidget(QWidget):
         return float(self.spin.value())
 
 
+class NodeOverrideCard(Card):
+    """Editable card for a single ComfyUI node in the Batch Node Editor tab."""
+
+    def __init__(self, info: EditableNodeInfo, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.node_id = info.node_id
+        self.node_type = info.node_type
+        self._initial_widgets: Dict[str, Any] = dict(info.widgets)
+        self._editors: Dict[str, Tuple[str, QWidget]] = {}  # key -> (kind, widget)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        self.checkbox = QCheckBox(info.title)
+        self.checkbox.setStyleSheet("font-weight: 600; color: #F4F6FC;")
+        self.checkbox.setToolTip("勾選後，批量套用時會將此節點的參數同步寫入所有工作流")
+        hdr.addWidget(self.checkbox)
+
+        hdr.addWidget(BadgeLabel(f"#{info.node_id}", "#1B2132", "#9DA6BF", "#2B334D"))
+        if info.is_character_lora:
+            hdr.addWidget(BadgeLabel("角色 LoRA", "#231D45", "#C4B5FD", "#4C3D99"))
+
+        self.diff_badge = BadgeLabel("已套用範本", "#122B24", "#34D399", "#1E4A3D")
+        self.diff_badge.setVisible(False)
+        hdr.addWidget(self.diff_badge)
+        hdr.addStretch(1)
+        lay.addLayout(hdr)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(22, 2, 0, 0)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(5)
+
+        row_idx = 0
+        for key, val in info.widgets.items():
+            if key == "seed":
+                # Keep each workflow's own seed untouched by default
+                continue
+            lbl = QLabel(key)
+            lbl.setObjectName("FieldLabel")
+            grid.addWidget(lbl, row_idx, 0, Qt.AlignmentFlag.AlignTop if key == "text" else Qt.AlignmentFlag.AlignVCenter)
+
+            if isinstance(val, bool):
+                cb = QCheckBox()
+                cb.setChecked(val)
+                cb.stateChanged.connect(lambda: self._mark_modified())
+                grid.addWidget(cb, row_idx, 1)
+                self._editors[key] = ("bool", cb)
+            elif isinstance(val, int) and not isinstance(val, bool):
+                sp = QSpinBox()
+                sp.setRange(-1000000, 1000000)
+                sp.setValue(val)
+                sp.valueChanged.connect(lambda: self._mark_modified())
+                grid.addWidget(sp, row_idx, 1)
+                self._editors[key] = ("int", sp)
+            elif isinstance(val, float):
+                dsp = QDoubleSpinBox()
+                dsp.setRange(-100.0, 100.0)
+                dsp.setSingleStep(0.05)
+                dsp.setDecimals(2)
+                dsp.setValue(val)
+                dsp.valueChanged.connect(lambda: self._mark_modified())
+                grid.addWidget(dsp, row_idx, 1)
+                self._editors[key] = ("float", dsp)
+            elif key == "text":
+                pe = QPlainTextEdit(str(val))
+                pe.setFixedHeight(52)
+                pe.textChanged.connect(lambda: self._mark_modified())
+                grid.addWidget(pe, row_idx, 1)
+                self._editors[key] = ("text", pe)
+            else:
+                row_wrap = QHBoxLayout()
+                row_wrap.setSpacing(6)
+                le = QLineEdit(str(val))
+                le.textChanged.connect(lambda: self._mark_modified())
+                row_wrap.addWidget(le, 1)
+                if key == "lora_name":
+                    pick = QPushButton("挑選")
+                    pick.setCursor(Qt.CursorShape.PointingHandCursor)
+                    pick.clicked.connect(lambda _=False, target=le: self._pick_lora_file(target))
+                    row_wrap.addWidget(pick)
+                grid.addLayout(row_wrap, row_idx, 1)
+                self._editors[key] = ("str", le)
+
+            row_idx += 1
+
+        grid.setColumnStretch(1, 1)
+        lay.addLayout(grid)
+
+    def _pick_lora_file(self, line_edit: QLineEdit) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "選擇 LoRA (.safetensors)",
+            "",
+            "Safetensors (*.safetensors);;All Files (*)",
+        )
+        if file_path:
+            line_edit.setText(Path(file_path).name)
+
+    def _mark_modified(self) -> None:
+        if not self.checkbox.isChecked():
+            self.checkbox.setChecked(True)
+
+    def set_checked(self, checked: bool) -> None:
+        self.checkbox.blockSignals(True)
+        self.checkbox.setChecked(checked)
+        self.checkbox.blockSignals(False)
+        if not checked:
+            self.diff_badge.setVisible(False)
+
+    def apply_template_values(self, template_widgets: Dict[str, Any]) -> bool:
+        """Apply values from a template node. Returns True if any tracked field differed."""
+        changed = False
+        for key, (kind, widget) in self._editors.items():
+            if key not in template_widgets:
+                continue
+            new_val = template_widgets[key]
+            cur_val = self._get_widget_value(kind, widget)
+            if cur_val != new_val:
+                changed = True
+                self._set_widget_value(kind, widget, new_val)
+
+        if changed:
+            self.set_checked(True)
+            self.diff_badge.setVisible(True)
+        else:
+            self.diff_badge.setVisible(False)
+        return changed
+
+    @staticmethod
+    def _get_widget_value(kind: str, widget: QWidget) -> Any:
+        if kind == "bool":
+            return widget.isChecked()  # type: ignore[attr-defined]
+        if kind == "int":
+            return widget.value()  # type: ignore[attr-defined]
+        if kind == "float":
+            return widget.value()  # type: ignore[attr-defined]
+        if kind == "text":
+            return widget.toPlainText()  # type: ignore[attr-defined]
+        return widget.text()  # type: ignore[attr-defined]
+
+    @staticmethod
+    def _set_widget_value(kind: str, widget: QWidget, val: Any) -> None:
+        widget.blockSignals(True)
+        try:
+            if kind == "bool":
+                widget.setChecked(bool(val))  # type: ignore[attr-defined]
+            elif kind == "int":
+                widget.setValue(int(val))  # type: ignore[attr-defined]
+            elif kind == "float":
+                widget.setValue(float(val))  # type: ignore[attr-defined]
+            elif kind == "text":
+                widget.setPlainText(str(val))  # type: ignore[attr-defined]
+            else:
+                widget.setText(str(val))  # type: ignore[attr-defined]
+        finally:
+            widget.blockSignals(False)
+
+    def to_node_override(self) -> Optional[NodeOverride]:
+        if not self.checkbox.isChecked():
+            return None
+        updates: Dict[str, Any] = {}
+        for key, (kind, widget) in self._editors.items():
+            updates[key] = self._get_widget_value(kind, widget)
+        return NodeOverride(
+            node_id=self.node_id,
+            node_type=self.node_type,
+            widget_updates=updates,
+        )
+
+
 class DiffPreviewDialog(QDialog):
     def __init__(self, diff: WorkflowDiff, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"預覽修改差異 — {diff.filename}")
-        self.resize(780, 540)
+        self.resize(780, 560)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 18, 18, 18)
@@ -293,6 +477,12 @@ class DiffPreviewDialog(QDialog):
             strength_lbl = QLabel("<b>LoRA 強度調整：</b><br>" + "<br>".join(lines))
             strength_lbl.setWordWrap(True)
             lora_layout.addWidget(strength_lbl)
+
+        if diff.node_changes:
+            node_lines = [f"• {line}" for line in diff.node_changes]
+            node_lbl = QLabel("<b>節點批量修改：</b><br>" + "<br>".join(node_lines))
+            node_lbl.setWordWrap(True)
+            lora_layout.addWidget(node_lbl)
 
         layout.addWidget(lora_box)
 

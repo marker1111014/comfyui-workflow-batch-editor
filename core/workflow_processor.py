@@ -20,12 +20,43 @@ EXTRA_CLOTHING_OPTIONS = [
 EXTRA_CLOTHING_SET = {t.lower() for t in EXTRA_CLOTHING_OPTIONS}
 
 
+KNOWN_WIDGET_SCHEMAS: Dict[str, List[str]] = {
+    "LoraLoaderModelOnly": ["lora_name", "strength_model"],
+    "LoraLoader": ["lora_name", "strength_model", "strength_clip"],
+    "UNETLoader": ["unet_name", "weight_dtype"],
+    "CLIPLoader": ["clip_name", "type", "device"],
+    "VAELoader": ["vae_name"],
+    "CLIPTextEncode": ["text"],
+    "KSampler": ["seed", "control_after_generate", "steps", "cfg", "sampler_name", "scheduler", "denoise"],
+    "EmptyLatentImage": ["width", "height", "batch_size"],
+    "ResolutionSelector": ["aspect_ratio", "megapixels", "multiple"],
+    "SaveImage": ["filename_prefix"],
+}
+
+
 @dataclass
 class LoraSlotInfo:
     node_id: int
     lora_name: str
     strength: float
     is_character: bool = False
+
+
+@dataclass
+class EditableNodeInfo:
+    node_id: int
+    node_type: str
+    title: str
+    widgets: Dict[str, Any] = field(default_factory=dict)
+    is_positive_prompt: bool = False
+    is_character_lora: bool = False
+
+
+@dataclass
+class NodeOverride:
+    node_id: int
+    node_type: str
+    widget_updates: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -53,6 +84,7 @@ class ScanSummary:
     detected_lora_strength: float
     detected_bra_color: str
     detected_lora_slots: List[LoraSlotInfo] = field(default_factory=list)
+    detected_nodes: List[EditableNodeInfo] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
 
 
@@ -64,7 +96,8 @@ class BatchOptions:
     new_lora: str
     lora_strength: Optional[float] = None  # Deprecated single-node override; kept for compatibility
     lora_strength_overrides: Dict[int, float] = field(default_factory=dict)  # node_id -> strength
-    clothing_color: str = "keep"  # "keep", "black", "white"
+    node_overrides: List[NodeOverride] = field(default_factory=list)
+    clothing_color: str = "keep"  # "keep", "black", "white", "nude"
     extra_clothing: str = "keep"  # "keep", "none", or one of EXTRA_CLOTHING_OPTIONS
     excluded_extra_filenames: Set[str] = field(default_factory=set)
     output_mode: str = "new_folder"  # "new_folder" or "overwrite"
@@ -85,6 +118,7 @@ class WorkflowDiff:
     prompt_changed: bool
     lora_changed: bool
     lora_strength_changes: List[Tuple[int, str, float, float]] = field(default_factory=list)
+    node_changes: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -363,13 +397,22 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
         if color_counts:
             detected_bra_color = max(color_counts, key=lambda k: color_counts[k])
 
+    detected_nodes: List[EditableNodeInfo] = []
+    if valid:
+        try:
+            first_data = json.loads(valid[0].path.read_text(encoding="utf-8"))
+            detected_nodes = extract_editable_nodes(first_data)
+        except Exception as exc:
+            logger.warning("Failed to extract editable nodes from %s: %s", valid[0].filename, exc)
+
     logger.info(
-        "Scan complete: %d valid, %d errors | detected_lora=%s | detected_bra_color=%s | lora_slots=%d",
+        "Scan complete: %d valid, %d errors | detected_lora=%s | detected_bra_color=%s | lora_slots=%d | nodes=%d",
         len(valid),
         len(errors),
         detected_lora,
         detected_bra_color,
         len(detected_lora_slots),
+        len(detected_nodes),
     )
     return ScanSummary(
         workflows=workflows,
@@ -378,8 +421,72 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
         detected_lora_strength=detected_strength,
         detected_bra_color=detected_bra_color,
         detected_lora_slots=detected_lora_slots,
+        detected_nodes=detected_nodes,
         errors=errors,
     )
+
+
+def _extract_node_widgets(node: Dict[str, Any]) -> Dict[str, Any]:
+    named = node.get("widgets_values_named")
+    if isinstance(named, dict) and named:
+        return dict(named)
+    vals = node.get("widgets_values")
+    if not isinstance(vals, list) or not vals:
+        return {}
+    schema = KNOWN_WIDGET_SCHEMAS.get(str(node.get("type", "")))
+    if schema:
+        return {schema[i]: vals[i] for i in range(min(len(schema), len(vals)))}
+    return {f"arg_{i}": v for i, v in enumerate(vals)}
+
+
+def extract_editable_nodes(data: Dict[str, Any]) -> List[EditableNodeInfo]:
+    pos_node = _find_positive_prompt_node(data)
+    pos_id = pos_node.get("id") if pos_node else None
+    char_lora = _find_character_lora_node(data)
+    char_lora_id = char_lora.get("id") if char_lora else None
+
+    result: List[EditableNodeInfo] = []
+    for node in data.get("nodes", []):
+        nid = node.get("id")
+        ntype = str(node.get("type") or "")
+        if nid is None or not ntype:
+            continue
+        widgets = _extract_node_widgets(node)
+        if not widgets:
+            continue
+        title = str(node.get("title") or ntype)
+        result.append(
+            EditableNodeInfo(
+                node_id=int(nid),
+                node_type=ntype,
+                title=title,
+                widgets=widgets,
+                is_positive_prompt=(nid == pos_id),
+                is_character_lora=(nid == char_lora_id),
+            )
+        )
+
+    # Sort: LoRA nodes first, then Loaders, Negative Prompt, KSampler, rest
+    def _sort_key(n: EditableNodeInfo) -> Tuple[int, int]:
+        if n.node_type in ("LoraLoaderModelOnly", "LoraLoader"):
+            return (0, n.node_id)
+        if n.node_type in ("UNETLoader", "CLIPLoader", "VAELoader"):
+            return (1, n.node_id)
+        if n.node_type == "CLIPTextEncode" and not n.is_positive_prompt:
+            return (2, n.node_id)
+        if n.node_type == "KSampler":
+            return (3, n.node_id)
+        if n.is_positive_prompt:
+            return (5, n.node_id)
+        return (4, n.node_id)
+
+    result.sort(key=_sort_key)
+    return result
+
+
+def load_template_nodes(template_path: Path) -> List[EditableNodeInfo]:
+    data = json.loads(template_path.read_text(encoding="utf-8"))
+    return extract_editable_nodes(data)
 
 
 def transform_prompt(
@@ -491,6 +598,48 @@ def apply_to_workflow_data(
     new_data = copy.deepcopy(data)
     exclude_extra = filename in options.excluded_extra_filenames
 
+    # 0. Apply generic batch node overrides (LoRA names, UNET, Negative Prompt, KSampler, etc.)
+    node_changes: List[str] = []
+    if options.node_overrides:
+        nodes_by_id = {
+            int(n["id"]): n
+            for n in new_data.get("nodes", [])
+            if n.get("id") is not None
+        }
+        for ov in options.node_overrides:
+            target = nodes_by_id.get(ov.node_id)
+            if target is None or str(target.get("type") or "") != ov.node_type:
+                continue
+            named = target.get("widgets_values_named")
+            vals = target.get("widgets_values")
+            schema = (
+                list(named.keys())
+                if isinstance(named, dict) and named
+                else KNOWN_WIDGET_SCHEMAS.get(ov.node_type, [])
+            )
+            changed_keys: List[str] = []
+            for key, new_val in ov.widget_updates.items():
+                old_val = None
+                if isinstance(named, dict) and key in named:
+                    old_val = named[key]
+                    named[key] = new_val
+                if isinstance(vals, list):
+                    idx = None
+                    if key in schema:
+                        idx = schema.index(key)
+                    elif key.startswith("arg_") and key[4:].isdigit():
+                        idx = int(key[4:])
+                    if idx is not None and 0 <= idx < len(vals):
+                        if old_val is None:
+                            old_val = vals[idx]
+                        vals[idx] = new_val
+                if old_val != new_val:
+                    changed_keys.append(f"{key}: {old_val} → {new_val}")
+            if changed_keys:
+                node_changes.append(
+                    f"Node #{ov.node_id} ({ov.node_type}): " + ", ".join(changed_keys)
+                )
+
     pos_node = _find_positive_prompt_node(new_data)
     old_prompt = ""
     new_prompt = ""
@@ -571,6 +720,7 @@ def apply_to_workflow_data(
         prompt_changed=(old_prompt != new_prompt),
         lora_changed=(old_lora != new_lora or bool(lora_strength_changes)),
         lora_strength_changes=lora_strength_changes,
+        node_changes=node_changes,
     )
     return new_data, diff
 

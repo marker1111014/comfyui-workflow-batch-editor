@@ -6,7 +6,9 @@ import pytest
 
 from core.workflow_processor import (
     BatchOptions,
+    NodeOverride,
     execute_batch,
+    load_template_nodes,
     scan_workflows_folder,
 )
 
@@ -247,5 +249,70 @@ def test_nude_clothing_option(
     assert "white lace bra" in tags07_back
     assert "nude" not in tags07_back
     assert "nude bald faceless man" in tags07_back
+
+
+def test_batch_node_overrides_from_template(
+    real_workflows_dir: Path, tmp_path: Path
+) -> None:
+    tpl_path = Path(
+        "/home/antigravity/upload/2b6180f6-f5df-41a6-a729-857a3bb4fe6c/01bra_lace.json"
+    )
+    if not tpl_path.exists():
+        pytest.skip("Template file not present")
+
+    summary = scan_workflows_folder(real_workflows_dir)
+    tpl_nodes = {n.node_id: n for n in load_template_nodes(tpl_path)}
+
+    overrides = []
+    for base_node in summary.detected_nodes:
+        if base_node.is_positive_prompt:
+            continue
+        tpl_node = tpl_nodes.get(base_node.node_id)
+        if tpl_node:
+            updates = {
+                k: v for k, v in tpl_node.widgets.items() if k != "seed"
+            }
+            if updates != {k: v for k, v in base_node.widgets.items() if k != "seed"}:
+                overrides.append(
+                    NodeOverride(
+                        node_id=base_node.node_id,
+                        node_type=base_node.node_type,
+                        widget_updates=updates,
+                    )
+                )
+
+    assert len(overrides) >= 6  # Nodes 12, 19, 28, 44, 59, 61, 62
+
+    out_dir = tmp_path / "template_synced"
+    opts = BatchOptions(
+        old_traits="",
+        new_traits="",
+        old_lora="",
+        new_lora="",
+        node_overrides=overrides,
+        output_mode="new_folder",
+        output_dir=out_dir,
+    )
+    res = execute_batch(summary.workflows, opts)
+    assert res.updated_files == 42
+
+    # Check 42aftersex.json got all template node updates while preserving its own positive prompt & seed
+    d42_orig = json.loads((real_workflows_dir / "42aftersex.json").read_text(encoding="utf-8"))
+    d42_new = json.loads((out_dir / "42aftersex.json").read_text(encoding="utf-8"))
+    orig_nodes = {n["id"]: n for n in d42_orig["nodes"]}
+    new_nodes = {n["id"]: n for n in d42_new["nodes"]}
+
+    assert new_nodes[11]["widgets_values"][0] == orig_nodes[11]["widgets_values"][0]
+    assert new_nodes[19]["widgets_values_named"]["seed"] == orig_nodes[19]["widgets_values_named"]["seed"]
+    assert new_nodes[19]["widgets_values_named"]["steps"] == 15
+    assert new_nodes[19]["widgets_values"][2] == 15
+    assert new_nodes[28]["widgets_values_named"]["batch_size"] == 1
+    assert new_nodes[44]["widgets_values_named"]["unet_name"] == "anima-base-v1.0.safetensors"
+    assert new_nodes[59]["widgets_values_named"]["lora_name"] == "anima-turbo-lora-v0.2.safetensors"
+    assert new_nodes[61]["widgets_values_named"]["lora_name"] == "cunny_funky_style_anima_v2-000003.safetensors"
+    assert new_nodes[61]["widgets_values_named"]["strength_model"] == 0.5
+    assert new_nodes[62]["widgets_values_named"]["lora_name"] == "Z3ZZ4-000036.safetensors"
+    assert "artist name" in new_nodes[12]["widgets_values_named"]["text"]
+
 
 

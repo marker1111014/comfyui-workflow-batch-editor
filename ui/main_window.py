@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSplitter,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -31,6 +32,7 @@ from core.workflow_processor import (
     ScanSummary,
     WorkflowInfo,
     execute_batch,
+    load_template_nodes,
     preview_workflow,
     scan_workflows_folder,
 )
@@ -40,6 +42,7 @@ from ui.widgets import (
     DiffPreviewDialog,
     LogViewerDialog,
     LoraStrengthRowWidget,
+    NodeOverrideCard,
     PillSelector,
     WorkflowRowWidget,
 )
@@ -75,6 +78,7 @@ class MainWindow(QMainWindow):
         self.excluded_extra: Set[str] = set(self.config.excluded_extra_workflows)
         self.row_widgets: Dict[str, WorkflowRowWidget] = {}
         self.lora_strength_rows: List[LoraStrengthRowWidget] = []
+        self.node_cards: List[NodeOverrideCard] = []
         self._dark_titlebar_applied = False
 
         self._build_ui()
@@ -147,7 +151,27 @@ class MainWindow(QMainWindow):
         splitter.setHandleWidth(8)
         body_layout.addWidget(splitter)
 
-        # Left Scrollable Controls
+        # Left Panel Wrapper with Mode Switcher (Character/Clothing vs Batch Node Editor)
+        left_panel = QWidget()
+        left_panel.setObjectName("TransparentPane")
+        left_panel_lay = QVBoxLayout(left_panel)
+        left_panel_lay.setContentsMargins(0, 0, 0, 0)
+        left_panel_lay.setSpacing(10)
+
+        self.left_tab_selector = PillSelector(
+            [
+                ("character", "角色與衣物"),
+                ("nodes", "節點批量設定（LoRA / 模型 / 參數）"),
+            ],
+            default_value="character",
+        )
+        self.left_tab_selector.changed.connect(self._on_left_tab_changed)
+        left_panel_lay.addWidget(self.left_tab_selector)
+
+        self.left_stack = QStackedWidget()
+        left_panel_lay.addWidget(self.left_stack, 1)
+
+        # Page 0: Character & Clothing Scrollable Controls
         left_scroll = QScrollArea()
         left_scroll.setWidgetResizable(True)
         left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -293,7 +317,55 @@ class MainWindow(QMainWindow):
         left_col.addStretch(1)
 
         left_scroll.setWidget(left_container)
-        splitter.addWidget(left_scroll)
+        self.left_stack.addWidget(left_scroll)
+
+        # Page 1: Batch Node Editor
+        nodes_page = QWidget()
+        nodes_page.setObjectName("TransparentPane")
+        nodes_page_lay = QVBoxLayout(nodes_page)
+        nodes_page_lay.setContentsMargins(0, 0, 0, 0)
+        nodes_page_lay.setSpacing(8)
+
+        nodes_toolbar = Card()
+        nt_lay = QHBoxLayout(nodes_toolbar)
+        nt_lay.setContentsMargins(12, 8, 12, 8)
+        nt_lay.setSpacing(8)
+
+        import_tpl_btn = QPushButton("從範本 .json 匯入差異")
+        import_tpl_btn.setObjectName("PrimaryBtn")
+        import_tpl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        import_tpl_btn.setToolTip("選擇一個已改好的工作流 .json，自動比對並勾選所有變動的節點（LoRA、模型、負向提示詞、KSampler 等）")
+        import_tpl_btn.clicked.connect(self._import_template_nodes)
+        nt_lay.addWidget(import_tpl_btn)
+
+        clear_nodes_btn = QPushButton("全部取消勾選")
+        clear_nodes_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        clear_nodes_btn.clicked.connect(self._clear_all_node_checks)
+        nt_lay.addWidget(clear_nodes_btn)
+
+        nt_lay.addStretch(1)
+        self.nodes_checked_badge = BadgeLabel("已勾選 0 個節點", "#1D2233", "#9DA6BF", "#2A3147")
+        nt_lay.addWidget(self.nodes_checked_badge)
+        nodes_page_lay.addWidget(nodes_toolbar)
+
+        nodes_scroll = QScrollArea()
+        nodes_scroll.setWidgetResizable(True)
+        nodes_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        nodes_scroll.viewport().setObjectName("TransparentPane")
+        nodes_container = QWidget()
+        nodes_container.setObjectName("TransparentPane")
+        self.nodes_list_layout = QVBoxLayout(nodes_container)
+        self.nodes_list_layout.setContentsMargins(0, 0, 4, 0)
+        self.nodes_list_layout.setSpacing(8)
+        nodes_placeholder = QLabel("載入工作流資料夾後，這裡會列出所有可批量修改的節點。")
+        nodes_placeholder.setObjectName("HintLabel")
+        self.nodes_list_layout.addWidget(nodes_placeholder)
+        self.nodes_list_layout.addStretch(1)
+        nodes_scroll.setWidget(nodes_container)
+        nodes_page_lay.addWidget(nodes_scroll, 1)
+
+        self.left_stack.addWidget(nodes_page)
+        splitter.addWidget(left_panel)
 
         # Right Panel: Workflow List & Exclusion Controls
         right_card = Card()
@@ -437,6 +509,7 @@ class MainWindow(QMainWindow):
             self.old_lora_edit.setText(summary.detected_lora)
 
         self._populate_lora_strengths(summary)
+        self._populate_node_cards(summary)
 
         color_map = {
             "black": "黑色 (Black)",
@@ -457,6 +530,83 @@ class MainWindow(QMainWindow):
                 f"有 {len(summary.errors)} 個檔案讀取失敗，詳細請查看執行日誌。\n"
                 + "\n".join(summary.errors[:5]),
             )
+
+    def _on_left_tab_changed(self, tab_key: str) -> None:
+        self.left_stack.setCurrentIndex(0 if tab_key == "character" else 1)
+
+    def _populate_node_cards(self, summary: ScanSummary) -> None:
+        while self.nodes_list_layout.count():
+            item = self.nodes_list_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self.node_cards.clear()
+
+        editable = [n for n in summary.detected_nodes if not n.is_positive_prompt]
+        if not editable:
+            lbl = QLabel("未偵測到可編輯的節點")
+            lbl.setObjectName("HintLabel")
+            self.nodes_list_layout.addWidget(lbl)
+            self.nodes_list_layout.addStretch(1)
+            self._update_nodes_checked_badge()
+            return
+
+        for ninfo in editable:
+            card = NodeOverrideCard(ninfo)
+            card.checkbox.stateChanged.connect(self._update_nodes_checked_badge)
+            self.nodes_list_layout.addWidget(card)
+            self.node_cards.append(card)
+
+        self.nodes_list_layout.addStretch(1)
+        self._update_nodes_checked_badge()
+
+    def _update_nodes_checked_badge(self) -> None:
+        checked = sum(1 for c in self.node_cards if c.checkbox.isChecked())
+        self.nodes_checked_badge.setText(f"已勾選 {checked} 個節點")
+
+    def _clear_all_node_checks(self) -> None:
+        for card in self.node_cards:
+            card.set_checked(False)
+        self._update_nodes_checked_badge()
+
+    def _import_template_nodes(self) -> None:
+        if not self.node_cards:
+            QMessageBox.information(self, "提示", "請先載入工作流資料夾。")
+            return
+        start = self.config.last_workflow_dir or str(Path.home())
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "選擇已改好的範本工作流 (.json)",
+            start,
+            "ComfyUI Workflow (*.json);;All Files (*)",
+        )
+        if not file_path:
+            return
+        try:
+            tpl_nodes = load_template_nodes(Path(file_path))
+        except Exception as exc:
+            logger.exception("Failed to load template nodes from %s", file_path)
+            QMessageBox.critical(self, "讀取範本失敗", str(exc))
+            return
+
+        tpl_by_id = {n.node_id: n for n in tpl_nodes}
+        changed_count = 0
+        for card in self.node_cards:
+            tpl_node = tpl_by_id.get(card.node_id)
+            if tpl_node and tpl_node.node_type == card.node_type:
+                if card.apply_template_values(tpl_node.widgets):
+                    changed_count += 1
+            else:
+                card.set_checked(False)
+
+        self._update_nodes_checked_badge()
+        logger.info("Imported template %s: %d nodes differed and auto-checked", file_path, changed_count)
+        QMessageBox.information(
+            self,
+            "範本比對完成",
+            f"已從範本匯入並自動勾選 {changed_count} 個有變動的節點。\n"
+            "確認右側套用清單與輸出位置後，點擊「開始批量套用」即可同步到所有工作流！",
+        )
 
     def _populate_lora_strengths(self, summary: ScanSummary) -> None:
         while self.lora_strengths_layout.count():
@@ -575,6 +725,9 @@ class MainWindow(QMainWindow):
             for row in self.lora_strength_rows
             if row.is_enabled()
         }
+        node_overrides = [
+            ov for card in self.node_cards if (ov := card.to_node_override()) is not None
+        ]
 
         return BatchOptions(
             old_traits=self.old_traits_edit.toPlainText().strip(),
@@ -582,6 +735,7 @@ class MainWindow(QMainWindow):
             old_lora=self.old_lora_edit.text().strip(),
             new_lora=self.new_lora_edit.text().strip(),
             lora_strength_overrides=strength_overrides,
+            node_overrides=node_overrides,
             clothing_color=self.clothing_color_selector.value(),
             extra_clothing=self.extra_clothing_selector.value(),
             excluded_extra_filenames=set(self.excluded_extra),
