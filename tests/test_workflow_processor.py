@@ -201,19 +201,21 @@ def test_nude_clothing_option(
     res = execute_batch(summary.workflows, opts)
     assert res.updated_files == 42
 
-    # 01bra_lace.json: black lace bra -> nude, excluded from black thighhighs
+    # 01bra_lace.json: black lace bra -> nude, nipples, excluded from black thighhighs
     d01 = json.loads((out_dir / "01bra_lace.json").read_text(encoding="utf-8"))
     pos01 = [n for n in d01["nodes"] if n["id"] == 11][0]["widgets_values"][0]
     tags01 = [t.strip() for t in pos01.split(",")]
     assert "nude" in tags01
+    assert tags01[tags01.index("nude") + 1] == "nipples"
     assert "black lace bra" not in tags01
     assert "black thighhighs" not in tags01
 
-    # 02back.json: black lace bra -> nude, black lace underwear removed, black thighhighs before nude
+    # 02back.json: black lace bra -> nude, nipples, black lace underwear removed, black thighhighs before nude
     d02 = json.loads((out_dir / "02back.json").read_text(encoding="utf-8"))
     pos02 = [n for n in d02["nodes"] if n["id"] == 11][0]["widgets_values"][0]
     tags02 = [t.strip() for t in pos02.split(",")]
     assert "nude" in tags02
+    assert tags02[tags02.index("nude") + 1] == "nipples"
     assert "black lace bra" not in tags02
     assert "black lace underwear" not in tags02
     assert tags02.index("black thighhighs") < tags02.index("nude")
@@ -223,6 +225,7 @@ def test_nude_clothing_option(
     pos07 = [n for n in d07["nodes"] if n["id"] == 11][0]["widgets_values"][0]
     tags07 = [t.strip() for t in pos07.split(",")]
     assert "nude" in tags07
+    assert "nipples" in tags07
     assert "nude bald faceless man" in tags07
 
     # Re-scan nude folder: should detect bra_color='nude' and NOT include 'nude' in detected_traits
@@ -230,7 +233,7 @@ def test_nude_clothing_option(
     assert summary_nude.detected_bra_color == "nude"
     assert "nude" not in summary_nude.detected_traits.lower()
 
-    # Round-trip back from nude -> white lace bra: must NOT touch 'nude bald faceless man'
+    # Round-trip back from nude -> white lace bra: must NOT touch 'nude bald faceless man' and must remove 'nipples'
     opts_back = BatchOptions(
         old_traits=summary_nude.detected_traits,
         new_traits=summary_nude.detected_traits,
@@ -249,6 +252,7 @@ def test_nude_clothing_option(
     tags07_back = [t.strip() for t in pos07_back.split(",")]
     assert "white lace bra" in tags07_back
     assert "nude" not in tags07_back
+    assert "nipples" not in tags07_back
     assert "nude bald faceless man" in tags07_back
 
 

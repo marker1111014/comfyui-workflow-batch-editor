@@ -537,8 +537,9 @@ def transform_prompt(
             tags = new_tags + preserved_extra + tags[bra_idx:]
             replaced_traits_end_idx = len(new_tags)
 
-    # 2. Update clothing color (lace bra & lace underwear, or nude)
+    # 2. Update clothing color (lace bra & lace underwear, or nude + nipples)
     if clothing_color == "nude":
+        has_nipples_already = any(t.lower() == "nipples" for t in tags)
         updated_tags: List[str] = []
         nude_inserted = False
         for t in tags:
@@ -546,6 +547,8 @@ def transform_prompt(
             if low in ("black lace bra", "white lace bra", "lace bra", "nude"):
                 if not nude_inserted:
                     updated_tags.append("nude")
+                    if not has_nipples_already:
+                        updated_tags.append("nipples")
                     nude_inserted = True
             elif low in ("black lace underwear", "white lace underwear", "lace underwear"):
                 continue
@@ -563,6 +566,8 @@ def transform_prompt(
                     bra_inserted = True
             elif low in ("black lace underwear", "white lace underwear", "lace underwear"):
                 updated_tags.append(f"{clothing_color} lace underwear")
+            elif low == "nipples":
+                continue
             else:
                 updated_tags.append(t)
         tags = updated_tags
