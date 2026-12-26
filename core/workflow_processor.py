@@ -99,6 +99,7 @@ class BatchOptions:
     node_overrides: List[NodeOverride] = field(default_factory=list)
     clothing_color: str = "keep"  # "keep", "black", "white", "nude"
     extra_clothing: str = "keep"  # "keep", "none", or one of EXTRA_CLOTHING_OPTIONS
+    expression: str = "keep"  # "keep", "happy", "shy"
     excluded_extra_filenames: Set[str] = field(default_factory=set)
     output_mode: str = "new_folder"  # "new_folder" or "overwrite"
     output_dir: Optional[Path] = None
@@ -128,6 +129,12 @@ class BatchResult:
     excluded_extra_count: int
     skipped_errors: List[str] = field(default_factory=list)
     output_paths: List[Path] = field(default_factory=list)
+
+
+@dataclass
+class OutfitPackResult:
+    base_output_dir: Path
+    folder_results: Dict[str, BatchResult] = field(default_factory=dict)
 
 
 def _split_tags(prompt: str) -> List[str]:
@@ -496,6 +503,7 @@ def transform_prompt(
     clothing_color: str,
     extra_clothing: str,
     exclude_extra: bool,
+    expression: str = "keep",
 ) -> str:
     """Transform a single ComfyUI positive prompt according to user options."""
     tags = _split_tags(prompt)
@@ -587,6 +595,30 @@ def transform_prompt(
 
         tags = cleaned_tags
 
+    # 4. Update character expression (applies to all workflows)
+    if expression in ("happy", "shy"):
+        expr_tags: List[str] = []
+        i = 0
+        replaced_expr = False
+        while i < len(tags):
+            low = tags[i].lower()
+            next_low = tags[i + 1].lower() if i + 1 < len(tags) else ""
+            if low == "silly" and next_low == "blush":
+                if not replaced_expr:
+                    expr_tags.append(expression)
+                    replaced_expr = True
+                i += 2
+                continue
+            if low in ("silly", "happy", "shy"):
+                if not replaced_expr:
+                    expr_tags.append(expression)
+                    replaced_expr = True
+                i += 1
+                continue
+            expr_tags.append(tags[i])
+            i += 1
+        tags = expr_tags
+
     return _join_tags(tags)
 
 
@@ -652,6 +684,7 @@ def apply_to_workflow_data(
             clothing_color=options.clothing_color,
             extra_clothing=options.extra_clothing,
             exclude_extra=exclude_extra,
+            expression=options.expression,
         )
         if isinstance(pos_node.get("widgets_values"), list) and pos_node["widgets_values"]:
             pos_node["widgets_values"][0] = new_prompt
@@ -807,4 +840,46 @@ def execute_batch(workflows: List[WorkflowInfo], options: BatchOptions) -> Batch
         excluded_extra_count=excluded_count,
         skipped_errors=errors,
         output_paths=output_paths,
+    )
+
+
+def execute_outfit_pack(
+    workflows: List[WorkflowInfo],
+    base_options: BatchOptions,
+    base_output_dir: Path,
+    bra_color: str = "black",
+    extra_color: str = "black",
+) -> OutfitPackResult:
+    """Generate 6 outfit-state folders: bra, nude, bra and thighhigh, nude and thighhigh, bra and pantyhose, nude and pantyhose."""
+    resolved_bra = bra_color if bra_color in ("black", "white") else "black"
+    resolved_extra = extra_color if extra_color in ("black", "white") else "black"
+
+    presets = [
+        ("bra", resolved_bra, "none"),
+        ("nude", "nude", "none"),
+        ("bra and thighhigh", resolved_bra, f"{resolved_extra} thighhighs"),
+        ("nude and thighhigh", "nude", f"{resolved_extra} thighhighs"),
+        ("bra and pantyhose", resolved_bra, f"{resolved_extra} pantyhose"),
+        ("nude and pantyhose", "nude", f"{resolved_extra} pantyhose"),
+    ]
+
+    logger.info(
+        "Starting 6-outfit pack export to %s | bra_color=%s | extra_color=%s",
+        base_output_dir,
+        resolved_bra,
+        resolved_extra,
+    )
+    folder_results: Dict[str, BatchResult] = {}
+    for folder_name, c_color, e_cloth in presets:
+        sub_dir = base_output_dir / folder_name
+        sub_opts = copy.deepcopy(base_options)
+        sub_opts.clothing_color = c_color
+        sub_opts.extra_clothing = e_cloth
+        sub_opts.output_mode = "new_folder"
+        sub_opts.output_dir = sub_dir
+        folder_results[folder_name] = execute_batch(workflows, sub_opts)
+
+    return OutfitPackResult(
+        base_output_dir=base_output_dir,
+        folder_results=folder_results,
     )

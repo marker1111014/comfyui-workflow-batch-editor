@@ -32,6 +32,7 @@ from core.workflow_processor import (
     ScanSummary,
     WorkflowInfo,
     execute_batch,
+    execute_outfit_pack,
     load_template_nodes,
     preview_workflow,
     scan_workflows_folder,
@@ -69,8 +70,8 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("ComfyUI 角色工作流批量編輯器")
-        self.resize(1280, 860)
-        self.setMinimumSize(1060, 720)
+        self.resize(1300, 880)
+        self.setMinimumSize(1080, 740)
         self.setAcceptDrops(True)
 
         self.config: AppConfig = load_config()
@@ -79,6 +80,7 @@ class MainWindow(QMainWindow):
         self.row_widgets: Dict[str, WorkflowRowWidget] = {}
         self.lora_strength_rows: List[LoraStrengthRowWidget] = []
         self.node_cards: List[NodeOverrideCard] = []
+        self.detected_bra_color: str = "black"
         self._dark_titlebar_applied = False
 
         self._build_ui()
@@ -313,6 +315,20 @@ class MainWindow(QMainWindow):
         )
         cloth_lay.addWidget(self.extra_clothing_selector)
 
+        expr_lbl = QLabel("人物表情（全部工作流同步切換，不影響特定姿勢詞）：")
+        expr_lbl.setObjectName("FieldLabel")
+        cloth_lay.addWidget(expr_lbl)
+
+        self.expression_selector = PillSelector(
+            [
+                ("keep", "保持原樣"),
+                ("happy", "開心 (happy)"),
+                ("shy", "害羞 (shy)"),
+            ],
+            default_value="keep",
+        )
+        cloth_lay.addWidget(self.expression_selector)
+
         left_col.addWidget(cloth_card)
         left_col.addStretch(1)
 
@@ -443,6 +459,14 @@ class MainWindow(QMainWindow):
         preview_first_btn.clicked.connect(self._preview_first_workflow)
         bot_lay.addWidget(preview_first_btn)
 
+        self.outfit_pack_btn = QPushButton("一鍵產出 6 種服裝")
+        self.outfit_pack_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.outfit_pack_btn.setToolTip(
+            "沿用目前設定，一次產出 bra、nude、bra and thighhigh、nude and thighhigh、bra and pantyhose、nude and pantyhose 共 6 個資料夾"
+        )
+        self.outfit_pack_btn.clicked.connect(self._run_outfit_pack)
+        bot_lay.addWidget(self.outfit_pack_btn)
+
         self.apply_btn = QPushButton("開始批量套用")
         self.apply_btn.setObjectName("PrimaryBtn")
         self.apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -510,6 +534,9 @@ class MainWindow(QMainWindow):
 
         self._populate_lora_strengths(summary)
         self._populate_node_cards(summary)
+
+        if summary.detected_bra_color in ("black", "white"):
+            self.detected_bra_color = summary.detected_bra_color
 
         color_map = {
             "black": "黑色 (Black)",
@@ -738,6 +765,7 @@ class MainWindow(QMainWindow):
             node_overrides=node_overrides,
             clothing_color=self.clothing_color_selector.value(),
             extra_clothing=self.extra_clothing_selector.value(),
+            expression=self.expression_selector.value(),
             excluded_extra_filenames=set(self.excluded_extra),
             output_mode="overwrite" if overwrite else "new_folder",
             output_dir=out_dir,
@@ -814,6 +842,60 @@ class MainWindow(QMainWindow):
         # Refresh if overwritten so UI reflects new state
         if options.output_mode == "overwrite":
             self._reload_current_folder()
+
+    def _run_outfit_pack(self) -> None:
+        if not self.workflows:
+            QMessageBox.information(self, "提示", "請先選擇工作流資料夾。")
+            return
+
+        out_dir_text = self.out_dir_edit.text().strip()
+        if not out_dir_text:
+            start = self.config.last_workflow_dir or str(Path.home())
+            picked = QFileDialog.getExistingDirectory(self, "選擇要建立 6 種服裝資料夾的根目錄", start)
+            if not picked:
+                return
+            out_dir_text = picked
+            self.out_dir_edit.setText(out_dir_text)
+
+        base_out_dir = Path(out_dir_text)
+        options = self._build_options()
+
+        ui_bra = self.clothing_color_selector.value()
+        bra_color = ui_bra if ui_bra in ("black", "white") else self.detected_bra_color
+        if bra_color not in ("black", "white"):
+            bra_color = "black"
+
+        ui_extra = self.extra_clothing_selector.value()
+        extra_color = "white" if "white" in ui_extra else "black"
+
+        self.config.excluded_extra_workflows = sorted(self.excluded_extra)
+        self.config.last_output_dir = str(base_out_dir)
+        save_config(self.config)
+
+        try:
+            pack_res = execute_outfit_pack(
+                self.workflows,
+                options,
+                base_out_dir,
+                bra_color=bra_color,
+                extra_color=extra_color,
+            )
+        except Exception as exc:
+            logger.exception("6-outfit pack export failed")
+            QMessageBox.critical(self, "產出失敗", f"產出 6 種服裝發生錯誤：{exc}\n\n請打開「執行日誌」複製詳細記錄。")
+            return
+
+        lines = [
+            f"• {name}：{res.updated_files}/{res.total_files} 個（排除絲襪 {res.excluded_extra_count} 個）"
+            for name, res in pack_res.folder_results.items()
+        ]
+        QMessageBox.information(
+            self,
+            "6 種服裝組合產出完成",
+            f"已於 {pack_res.base_output_dir} 建立 6 個服裝資料夾\n"
+            f"（內衣顏色：{bra_color} ｜ 絲襪顏色：{extra_color}）：\n\n"
+            + "\n".join(lines),
+        )
 
     def _open_log_viewer(self) -> None:
         dlg = LogViewerDialog(self)

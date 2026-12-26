@@ -8,6 +8,7 @@ from core.workflow_processor import (
     BatchOptions,
     NodeOverride,
     execute_batch,
+    execute_outfit_pack,
     load_template_nodes,
     scan_workflows_folder,
 )
@@ -313,6 +314,102 @@ def test_batch_node_overrides_from_template(
     assert new_nodes[61]["widgets_values_named"]["strength_model"] == 0.5
     assert new_nodes[62]["widgets_values_named"]["lora_name"] == "Z3ZZ4-000036.safetensors"
     assert "artist name" in new_nodes[12]["widgets_values_named"]["text"]
+
+
+def test_expression_switching_and_6_outfit_pack(tmp_path: Path) -> None:
+    latest_zip = Path(
+        "/home/antigravity/upload/1b618c8b-a655-440a-8ac5-f0e6ac2641c0/新增資料夾.zip"
+    )
+    if not latest_zip.exists():
+        pytest.skip("Latest workflow zip not present")
+
+    src_dir = tmp_path / "latest_src"
+    src_dir.mkdir()
+    with zipfile.ZipFile(latest_zip, "r") as z:
+        for info in z.infolist():
+            if info.filename.endswith(".json"):
+                (src_dir / Path(info.filename).name).write_bytes(z.read(info.filename))
+
+    summary = scan_workflows_folder(src_dir)
+    assert len(summary.workflows) == 42
+
+    pack_dir = tmp_path / "pack_out"
+    excluded = {"01bra_lace.json", "14blowjob_side.json"}
+    opts = BatchOptions(
+        old_traits=summary.detected_traits,
+        new_traits=summary.detected_traits,
+        old_lora=summary.detected_lora,
+        new_lora=summary.detected_lora,
+        expression="happy",
+        excluded_extra_filenames=excluded,
+    )
+
+    pack_res = execute_outfit_pack(
+        summary.workflows,
+        opts,
+        pack_dir,
+        bra_color="white",
+        extra_color="black",
+    )
+
+    expected_folders = [
+        "bra",
+        "nude",
+        "bra and thighhigh",
+        "nude and thighhigh",
+        "bra and pantyhose",
+        "nude and pantyhose",
+    ]
+    assert list(pack_res.folder_results.keys()) == expected_folders
+    for fname in expected_folders:
+        assert pack_res.folder_results[fname].updated_files == 42
+        assert len(list((pack_dir / fname).glob("*.json"))) == 42
+
+    # Check 'bra': white lace bra, NO thighhighs, happy expression (silly, blush replaced)
+    d_bra_02 = json.loads((pack_dir / "bra" / "02back.json").read_text(encoding="utf-8"))
+    pos_bra_02 = [n for n in d_bra_02["nodes"] if n["id"] == 11][0]["widgets_values_named"]["text"]
+    tags_bra_02 = [t.strip() for t in pos_bra_02.split(",")]
+    assert "white lace bra" in tags_bra_02
+    assert "white lace underwear" in tags_bra_02
+    assert "happy" in tags_bra_02
+    assert "silly" not in tags_bra_02
+    assert "blush" not in tags_bra_02
+    assert "black thighhighs" not in tags_bra_02
+
+    # Check 'nude and pantyhose' on excluded 01bra_lace.json vs non-excluded 22missionary_2.json
+    d_np_01 = json.loads((pack_dir / "nude and pantyhose" / "01bra_lace.json").read_text(encoding="utf-8"))
+    pos_np_01 = [n for n in d_np_01["nodes"] if n["id"] == 11][0]["widgets_values_named"]["text"]
+    tags_np_01 = [t.strip() for t in pos_np_01.split(",")]
+    assert "nude" in tags_np_01
+    assert "black pantyhose" not in tags_np_01
+    assert "happy" in tags_np_01  # Expression still applied to excluded!
+
+    d_np_22 = json.loads((pack_dir / "nude and pantyhose" / "22missionary_2.json").read_text(encoding="utf-8"))
+    pos_np_22 = [n for n in d_np_22["nodes"] if n["id"] == 11][0]["widgets_values_named"]["text"]
+    tags_np_22 = [t.strip() for t in pos_np_22.split(",")]
+    assert "nude" in tags_np_22
+    assert "black pantyhose" in tags_np_22
+    assert "happy" in tags_np_22
+    assert "ahegao" in tags_np_22  # Pose-specific tags preserved!
+
+    # Round-trip expression: happy -> shy
+    summary_happy = scan_workflows_folder(pack_dir / "nude")
+    opts_shy = BatchOptions(
+        old_traits="",
+        new_traits="",
+        old_lora="",
+        new_lora="",
+        expression="shy",
+        output_mode="overwrite",
+        create_backup=False,
+    )
+    execute_batch(summary_happy.workflows, opts_shy)
+    d_nude_22 = json.loads((pack_dir / "nude" / "22missionary_2.json").read_text(encoding="utf-8"))
+    pos_nude_22 = [n for n in d_nude_22["nodes"] if n["id"] == 11][0]["widgets_values_named"]["text"]
+    tags_nude_22 = [t.strip() for t in pos_nude_22.split(",")]
+    assert "shy" in tags_nude_22
+    assert "happy" not in tags_nude_22
+
 
 
 
