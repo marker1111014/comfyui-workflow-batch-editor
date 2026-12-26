@@ -2,7 +2,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QShowEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -484,7 +484,8 @@ class MainWindow(QMainWindow):
             self.out_dir_edit.setText(self.config.last_output_dir)
 
         if self.config.last_workflow_dir and Path(self.config.last_workflow_dir).is_dir():
-            self._load_folder(Path(self.config.last_workflow_dir))
+            target = Path(self.config.last_workflow_dir)
+            QTimer.singleShot(0, lambda p=target: self._load_folder(p))
 
     # ── Drag & Drop ─────────────────────────────────────────────────────
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:

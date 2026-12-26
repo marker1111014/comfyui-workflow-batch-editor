@@ -17,16 +17,29 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install dependencies & build Windows exe
+      - name: Install dependencies & build Windows app
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pyinstaller --noconfirm --clean --onefile --windowed --name ComfyBatchEditor main.py
-          mkdir release-win
-          Copy-Item dist\ComfyBatchEditor.exe release-win\
-          Copy-Item README.md release-win\
-          Compress-Archive -Path release-win\* -DestinationPath ComfyBatchEditor-Windows-x64.zip
+          pyinstaller --noconfirm --clean --onedir --windowed `
+            --name ComfyBatchEditor `
+            --icon assets\app_icon.ico `
+            --add-data "assets\app_icon.png;assets" `
+            --exclude-module PySide6.QtWebEngineCore `
+            --exclude-module PySide6.QtWebEngineWidgets `
+            --exclude-module PySide6.QtWebEngineQuick `
+            --exclude-module PySide6.QtPdf `
+            --exclude-module PySide6.QtQml `
+            --exclude-module PySide6.QtQuick `
+            --exclude-module PySide6.Qt3DCore `
+            --exclude-module PySide6.QtMultimedia `
+            --exclude-module PySide6.QtSql `
+            --exclude-module PySide6.QtTest `
+            --exclude-module pytest `
+            main.py
+          Copy-Item README.md dist\ComfyBatchEditor\
+          Compress-Archive -Path dist\ComfyBatchEditor\* -DestinationPath ComfyBatchEditor-Windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: ComfyBatchEditor-Windows-x64
@@ -39,16 +52,29 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install dependencies & build Linux binary
+      - name: Install dependencies & build Linux app
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pyinstaller --noconfirm --clean --onefile --windowed --name ComfyBatchEditor main.py
-          mkdir -p release-linux
-          cp dist/ComfyBatchEditor release-linux/
-          cp README.md release-linux/
-          chmod +x release-linux/ComfyBatchEditor
-          (cd release-linux && zip -r ../ComfyBatchEditor-Linux-x64.zip .)
+          pyinstaller --noconfirm --clean --onedir --windowed \
+            --name ComfyBatchEditor \
+            --icon assets/app_icon.png \
+            --add-data "assets/app_icon.png:assets" \
+            --exclude-module PySide6.QtWebEngineCore \
+            --exclude-module PySide6.QtWebEngineWidgets \
+            --exclude-module PySide6.QtWebEngineQuick \
+            --exclude-module PySide6.QtPdf \
+            --exclude-module PySide6.QtQml \
+            --exclude-module PySide6.QtQuick \
+            --exclude-module PySide6.Qt3DCore \
+            --exclude-module PySide6.QtMultimedia \
+            --exclude-module PySide6.QtSql \
+            --exclude-module PySide6.QtTest \
+            --exclude-module pytest \
+            main.py
+          cp README.md dist/ComfyBatchEditor/
+          chmod +x dist/ComfyBatchEditor/ComfyBatchEditor
+          (cd dist/ComfyBatchEditor && zip -r ../../ComfyBatchEditor-Linux-x64.zip .)
       - uses: actions/upload-artifact@v4
         with:
           name: ComfyBatchEditor-Linux-x64
