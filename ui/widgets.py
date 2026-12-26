@@ -149,24 +149,19 @@ class WorkflowRowWidget(QWidget):
         self.checkbox.stateChanged.connect(self._on_state_changed)
         layout.addWidget(self.checkbox)
 
-        name_lbl = QLabel(info.filename)
-        name_lbl.setStyleSheet("font-weight: 600; color: #E8ECF5;")
-        layout.addWidget(name_lbl)
+        self.name_lbl = QLabel(info.filename)
+        layout.addWidget(self.name_lbl)
 
         if info.parse_error:
             layout.addWidget(BadgeLabel("解析失敗", "#3B1D24", "#F87171", "#7F1D1D"))
         else:
             if info.has_underwear:
-                layout.addWidget(BadgeLabel("含 underwear", "#1D2642", "#93C5FD", "#2E3F6E"))
+                layout.addWidget(BadgeLabel("underwear", "#1D2642", "#93C5FD", "#2E3F6E"))
             if info.current_extra_clothing:
                 extra_txt = ", ".join(info.current_extra_clothing)
                 layout.addWidget(BadgeLabel(extra_txt, "#24223B", "#C4B5FD", "#3E3869"))
 
         layout.addStretch(1)
-
-        self.status_badge = BadgeLabel("", "#142E27", "#34D399", "#1F4D3F")
-        layout.addWidget(self.status_badge)
-        self._update_status_badge(apply_extra)
 
         preview_btn = QPushButton("預覽")
         preview_btn.setObjectName("GhostBtn")
@@ -175,48 +170,24 @@ class WorkflowRowWidget(QWidget):
         preview_btn.clicked.connect(lambda: self.preview_requested.emit(self.filename))
         layout.addWidget(preview_btn)
 
+        self._update_style(apply_extra)
+
     def _on_state_changed(self, state: int) -> None:
         checked = state == Qt.CheckState.Checked.value
-        self._update_status_badge(checked)
+        self._update_style(checked)
         self.toggled_apply_extra.emit(self.filename, checked)
 
     def set_apply_extra(self, apply_extra: bool) -> None:
         self.checkbox.blockSignals(True)
         self.checkbox.setChecked(apply_extra)
         self.checkbox.blockSignals(False)
-        self._update_status_badge(apply_extra)
+        self._update_style(apply_extra)
 
-    def _update_status_badge(self, apply_extra: bool) -> None:
+    def _update_style(self, apply_extra: bool) -> None:
         if apply_extra:
-            self.status_badge.setText("套用額外衣物")
-            self.status_badge.setStyleSheet(
-                """
-                QLabel {
-                    background-color: #122B24;
-                    color: #34D399;
-                    border: 1px solid #1E4A3D;
-                    border-radius: 6px;
-                    padding: 2px 7px;
-                    font-size: 11px;
-                    font-weight: 600;
-                }
-                """
-            )
+            self.name_lbl.setStyleSheet("font-weight: 600; color: #E8ECF5;")
         else:
-            self.status_badge.setText("排除額外衣物")
-            self.status_badge.setStyleSheet(
-                """
-                QLabel {
-                    background-color: #2E2212;
-                    color: #FBBF24;
-                    border: 1px solid #573E1B;
-                    border-radius: 6px;
-                    padding: 2px 7px;
-                    font-size: 11px;
-                    font-weight: 600;
-                }
-                """
-            )
+            self.name_lbl.setStyleSheet("font-weight: 500; color: #7C859E;")
 
 
 class LoraStrengthRowWidget(QWidget):
