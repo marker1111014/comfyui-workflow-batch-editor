@@ -72,6 +72,9 @@ jobs:
             --exclude-module PySide6.QtTest \
             --exclude-module pytest \
             main.py
+          rm -f dist/ComfyBatchEditor/_internal/libxkbcommon*.so* \
+                dist/ComfyBatchEditor/_internal/libstdc++.so* \
+                dist/ComfyBatchEditor/_internal/libgcc_s.so*
           cp README.md dist/ComfyBatchEditor/
           chmod +x dist/ComfyBatchEditor/ComfyBatchEditor
           (cd dist/ComfyBatchEditor && zip -r ../../ComfyBatchEditor-Linux-x64.zip .)

@@ -28,4 +28,8 @@ fi
   --exclude-module pytest \
   main.py
 
+rm -f dist/ComfyBatchEditor/_internal/libxkbcommon*.so* \
+      dist/ComfyBatchEditor/_internal/libstdc++.so* \
+      dist/ComfyBatchEditor/_internal/libgcc_s.so*
+
 echo "Built Linux app folder: dist/ComfyBatchEditor/ComfyBatchEditor"
