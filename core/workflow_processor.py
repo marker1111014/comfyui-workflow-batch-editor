@@ -19,6 +19,7 @@ from core.prompt_transform import (
     extract_candidate_traits,
     extract_pose_signature,
     split_tags,
+    strip_tag_weight,
     transform_prompt,
 )
 
@@ -122,6 +123,7 @@ class BatchOptions:
     extra_clothing: str = "keep"  # "keep", "none", or one of EXTRA_CLOTHING_OPTIONS
     expression: str = "keep"  # "keep", "happy", "shy"
     add_bare_shoulders: bool = False
+    clothing_weight: Optional[float] = None
     excluded_extra_filenames: Set[str] = field(default_factory=set)
     output_mode: str = "new_folder"  # "new_folder" or "overwrite"
     output_dir: Optional[Path] = None
@@ -360,7 +362,7 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
 
             tags = split_tags(pos_prompt)
             has_bra, has_underwear, bra_color = detect_bra_color(tags)
-            extra_found = [t for t in tags if t.lower() in EXTRA_CLOTHING_SET]
+            extra_found = [strip_tag_weight(t) for t in tags if strip_tag_weight(t).lower() in EXTRA_CLOTHING_SET]
 
             workflows.append(
                 WorkflowInfo(
@@ -611,6 +613,7 @@ def apply_to_workflow_data(
             exclude_extra=exclude_extra,
             expression=options.expression,
             add_bare_shoulders=options.add_bare_shoulders,
+            clothing_weight=options.clothing_weight,
         )
         if isinstance(pos_node.get("widgets_values"), list) and pos_node["widgets_values"]:
             pos_node["widgets_values"][0] = new_prompt

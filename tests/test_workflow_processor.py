@@ -546,6 +546,78 @@ def test_add_bare_shoulders_no_duplicate() -> None:
     assert [t.strip() for t in twice.split(",")].count("bare shoulders") == 1
 
 
+def test_clothing_weight_emphasis() -> None:
+    from core.prompt_transform import detect_bra_color, transform_prompt
+
+    src = "reze, black thighhighs, black lace bra, bare neck, black lace underwear, silly, blush"
+    boosted = transform_prompt(
+        src,
+        old_traits="",
+        new_traits="",
+        clothing_color="keep",
+        extra_clothing="keep",
+        exclude_extra=False,
+        clothing_weight=1.2,
+    )
+    tags = [t.strip() for t in boosted.split(",")]
+    assert "(black thighhighs:1.2)" in tags
+    assert "(black lace bra:1.2)" in tags
+    assert "(black lace underwear:1.2)" in tags
+    assert "bare neck" in tags  # non-clothing tag untouched
+
+    # Detection still works on weighted tags
+    has_bra, has_und, bra_color = detect_bra_color(tags)
+    assert (has_bra, has_und, bra_color) == (True, True, "black")
+
+    # Re-applying with a different weight updates cleanly without double wrapping
+    reboosted = transform_prompt(
+        boosted,
+        old_traits="",
+        new_traits="",
+        clothing_color="white",
+        extra_clothing="white pantyhose",
+        exclude_extra=False,
+        clothing_weight=1.25,
+    )
+    rtags = [t.strip() for t in reboosted.split(",")]
+    assert "(white pantyhose:1.25)" in rtags
+    assert "(white lace bra:1.25)" in rtags
+    assert "(white lace underwear:1.25)" in rtags
+    assert not any("((" in t for t in rtags)
+
+    # Switching to nude removes weighted bra/underwear, outputs plain nude, nipples, keeps weighted pantyhose
+    nude = transform_prompt(
+        reboosted,
+        old_traits="",
+        new_traits="",
+        clothing_color="nude",
+        extra_clothing="keep",
+        exclude_extra=False,
+        clothing_weight=1.25,
+    )
+    ntags = [t.strip() for t in nude.split(",")]
+    assert "nude" in ntags
+    assert "nipples" in ntags
+    assert "(white pantyhose:1.25)" in ntags
+    assert not any("lace bra" in t or "lace underwear" in t for t in ntags)
+
+    # Setting weight to 1.0 unwraps back to plain tags
+    plain = transform_prompt(
+        boosted,
+        old_traits="",
+        new_traits="",
+        clothing_color="keep",
+        extra_clothing="keep",
+        exclude_extra=False,
+        clothing_weight=1.0,
+    )
+    ptags = [t.strip() for t in plain.split(",")]
+    assert "black thighhighs" in ptags
+    assert "black lace bra" in ptags
+    assert "black lace underwear" in ptags
+
+
+
 
 
 

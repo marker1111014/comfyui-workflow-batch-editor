@@ -392,9 +392,29 @@ class MainWindow(QMainWindow):
         )
         cloth_lay.addWidget(self.expression_selector)
 
-        self.bare_shoulders_cb = QCheckBox("自動補 bare shoulders")
+        opts_row = QHBoxLayout()
+        opts_row.setSpacing(10)
+        self.bare_shoulders_cb = QCheckBox("補 bare shoulders")
         self.bare_shoulders_cb.setToolTip("在 bare neck / bare arms 旁自動補上 bare shoulders，壓制原角色上衣／外套／袖子殘留（不重複新增）")
-        cloth_lay.addWidget(self.bare_shoulders_cb)
+        opts_row.addWidget(self.bare_shoulders_cb)
+
+        opts_row.addStretch(1)
+
+        self.clothing_weight_cb = QCheckBox("內衣/絲襪權重")
+        self.clothing_weight_cb.setChecked(True)
+        self.clothing_weight_cb.setToolTip("提高 lace bra、lace underwear、thighhighs、pantyhose 的權重（例如 1.2 → (black lace bra:1.2)）；取消勾選則保持原樣")
+        opts_row.addWidget(self.clothing_weight_cb)
+
+        self.clothing_weight_spin = QDoubleSpinBox()
+        self.clothing_weight_spin.setRange(0.5, 2.0)
+        self.clothing_weight_spin.setSingleStep(0.05)
+        self.clothing_weight_spin.setDecimals(2)
+        self.clothing_weight_spin.setValue(1.2)
+        self.clothing_weight_spin.setFixedWidth(74)
+        self.clothing_weight_cb.toggled.connect(self.clothing_weight_spin.setEnabled)
+        opts_row.addWidget(self.clothing_weight_spin)
+
+        cloth_lay.addLayout(opts_row)
 
         left_col.addWidget(cloth_card)
         left_col.addStretch(1)
@@ -837,6 +857,9 @@ class MainWindow(QMainWindow):
         out_dir_text = self.out_dir_edit.text().strip()
         out_dir = Path(out_dir_text) if out_dir_text else None
         strength = self.lora_strength_spin.value() if self.override_strength_cb.isChecked() else None
+        clothing_weight = (
+            self.clothing_weight_spin.value() if self.clothing_weight_cb.isChecked() else None
+        )
 
         return BatchOptions(
             old_traits=self.old_traits_edit.toPlainText().strip(),
@@ -849,6 +872,7 @@ class MainWindow(QMainWindow):
             extra_clothing=self.extra_clothing_selector.value(),
             expression=self.expression_selector.value(),
             add_bare_shoulders=self.bare_shoulders_cb.isChecked(),
+            clothing_weight=clothing_weight,
             excluded_extra_filenames=set(self.excluded_extra),
             output_mode="overwrite" if overwrite else "new_folder",
             output_dir=out_dir,
