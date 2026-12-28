@@ -86,6 +86,7 @@ def transform_prompt(
     extra_clothing: str,
     exclude_extra: bool,
     expression: str = "keep",
+    add_bare_shoulders: bool = False,
 ) -> str:
     """Transform a single ComfyUI positive prompt according to user options."""
     tags = split_tags(prompt)
@@ -201,5 +202,26 @@ def transform_prompt(
             expr_tags.append(tags[i])
             i += 1
         tags = expr_tags
+
+    # 5. Optionally insert bare shoulders (without duplicating) to suppress residual top/jacket/sleeves
+    if add_bare_shoulders and not any(t.lower() == "bare shoulders" for t in tags):
+        anchor_idx = next(
+            (i for i, t in enumerate(tags) if t.lower() == "bare neck"),
+            None,
+        )
+        if anchor_idx is None:
+            anchor_idx = next(
+                (i for i, t in enumerate(tags) if t.lower() == "bare arms"),
+                None,
+            )
+        if anchor_idx is None:
+            anchor_idx = next(
+                (i for i, t in enumerate(tags) if t.lower() in ("nipples",) | _CLOTHING_BOUNDARY_TAGS),
+                None,
+            )
+        if anchor_idx is not None:
+            tags.insert(anchor_idx + 1, "bare shoulders")
+        else:
+            tags.append("bare shoulders")
 
     return join_tags(tags)

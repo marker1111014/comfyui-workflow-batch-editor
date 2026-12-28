@@ -121,6 +121,7 @@ class BatchOptions:
     clothing_color: str = "keep"  # "keep", "black", "white", "nude"
     extra_clothing: str = "keep"  # "keep", "none", or one of EXTRA_CLOTHING_OPTIONS
     expression: str = "keep"  # "keep", "happy", "shy"
+    add_bare_shoulders: bool = False
     excluded_extra_filenames: Set[str] = field(default_factory=set)
     output_mode: str = "new_folder"  # "new_folder" or "overwrite"
     output_dir: Optional[Path] = None
@@ -609,6 +610,7 @@ def apply_to_workflow_data(
             extra_clothing=options.extra_clothing,
             exclude_extra=exclude_extra,
             expression=options.expression,
+            add_bare_shoulders=options.add_bare_shoulders,
         )
         if isinstance(pos_node.get("widgets_values"), list) and pos_node["widgets_values"]:
             pos_node["widgets_values"][0] = new_prompt

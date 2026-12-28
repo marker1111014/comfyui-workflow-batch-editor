@@ -513,6 +513,40 @@ def test_match_png_filenames_from_reference(tmp_path: Path) -> None:
     assert summary.workflows[0].output_filename == "01bra_lace.json"
 
 
+def test_add_bare_shoulders_no_duplicate() -> None:
+    from core.prompt_transform import transform_prompt
+
+    src = "reze, black lace bra, bare neck, breasts focus, bare arms, silly, blush"
+    once = transform_prompt(
+        src,
+        old_traits="",
+        new_traits="",
+        clothing_color="keep",
+        extra_clothing="keep",
+        exclude_extra=False,
+        expression="keep",
+        add_bare_shoulders=True,
+    )
+    tags_once = [t.strip() for t in once.split(",")]
+    assert "bare shoulders" in tags_once
+    assert tags_once[tags_once.index("bare neck") + 1] == "bare shoulders"
+
+    # Re-running should not duplicate bare shoulders
+    twice = transform_prompt(
+        once,
+        old_traits="",
+        new_traits="",
+        clothing_color="keep",
+        extra_clothing="keep",
+        exclude_extra=False,
+        expression="keep",
+        add_bare_shoulders=True,
+    )
+    assert twice == once
+    assert [t.strip() for t in twice.split(",")].count("bare shoulders") == 1
+
+
+
 
 
 

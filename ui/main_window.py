@@ -392,6 +392,10 @@ class MainWindow(QMainWindow):
         )
         cloth_lay.addWidget(self.expression_selector)
 
+        self.bare_shoulders_cb = QCheckBox("自動補 bare shoulders")
+        self.bare_shoulders_cb.setToolTip("在 bare neck / bare arms 旁自動補上 bare shoulders，壓制原角色上衣／外套／袖子殘留（不重複新增）")
+        cloth_lay.addWidget(self.bare_shoulders_cb)
+
         left_col.addWidget(cloth_card)
         left_col.addStretch(1)
 
@@ -844,6 +848,7 @@ class MainWindow(QMainWindow):
             clothing_color=self.clothing_color_selector.value(),
             extra_clothing=self.extra_clothing_selector.value(),
             expression=self.expression_selector.value(),
+            add_bare_shoulders=self.bare_shoulders_cb.isChecked(),
             excluded_extra_filenames=set(self.excluded_extra),
             output_mode="overwrite" if overwrite else "new_folder",
             output_dir=out_dir,
