@@ -26,13 +26,15 @@ from PySide6.QtWidgets import (
 )
 
 from core.config import AppConfig, load_config, save_config
-from core.logger import get_logger
+from core.logger import get_app_base_dir, get_logger
 from core.workflow_processor import (
     BatchOptions,
     ScanSummary,
     WorkflowInfo,
     execute_batch,
     execute_outfit_pack,
+    export_workflows_from_images,
+    find_local_workflow_dir,
     load_template_nodes,
     preview_workflow,
     scan_workflows_folder,
@@ -126,6 +128,13 @@ class MainWindow(QMainWindow):
         reload_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         reload_btn.clicked.connect(self._reload_current_folder)
         header_layout.addWidget(reload_btn)
+
+        self.export_json_btn = QPushButton("匯出 JSON")
+        self.export_json_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.export_json_btn.setToolTip("將圖片內嵌的工作流直接匯出為原始 .json 檔案")
+        self.export_json_btn.setVisible(False)
+        self.export_json_btn.clicked.connect(self._export_png_workflows)
+        header_layout.addWidget(self.export_json_btn)
 
         log_btn = QPushButton("執行日誌")
         log_btn.setObjectName("GhostBtn")
@@ -486,6 +495,11 @@ class MainWindow(QMainWindow):
         if self.config.last_workflow_dir and Path(self.config.last_workflow_dir).is_dir():
             target = Path(self.config.last_workflow_dir)
             QTimer.singleShot(0, lambda p=target: self._load_folder(p))
+        else:
+            local_dir = find_local_workflow_dir(get_app_base_dir())
+            if local_dir is not None:
+                logger.info("Auto-detected local workflow folder: %s", local_dir)
+                QTimer.singleShot(0, lambda p=local_dir: self._load_folder(p))
 
     # ── Drag & Drop ─────────────────────────────────────────────────────
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
@@ -557,6 +571,8 @@ class MainWindow(QMainWindow):
             f"目前：{short_traits or '無'}  ·  {short_lora or '無'}  ·  {color_map.get(summary.detected_bra_color, '?')}"
         )
 
+        self.export_json_btn.setVisible(summary.source_kind == "png")
+
         self._populate_node_cards(summary)
         self._populate_workflow_list()
 
@@ -567,6 +583,19 @@ class MainWindow(QMainWindow):
                 f"有 {len(summary.errors)} 個檔案讀取失敗，詳細請查看執行日誌。\n"
                 + "\n".join(summary.errors[:5]),
             )
+
+    def _export_png_workflows(self) -> None:
+        if not self.workflows:
+            return
+        start = self.out_dir_edit.text().strip() or self.config.last_workflow_dir or str(Path.home())
+        out_dir = QFileDialog.getExistingDirectory(self, "選擇要匯出 .json 的資料夾", start)
+        if not out_dir:
+            return
+        res = export_workflows_from_images(self.workflows, Path(out_dir))
+        msg = f"已匯出 {res.updated_files} / {res.total_files} 個 .json 工作流至：\n{out_dir}"
+        if res.skipped_errors:
+            msg += f"\n\n略過 {len(res.skipped_errors)} 個檔案（詳見執行日誌）"
+        QMessageBox.information(self, "匯出完成", msg)
 
     def _on_left_tab_changed(self, tab_key: str) -> None:
         self.left_stack.setCurrentIndex(0 if tab_key == "character" else 1)
@@ -613,9 +642,9 @@ class MainWindow(QMainWindow):
         start = self.config.last_workflow_dir or str(Path.home())
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "選擇範本工作流 (.json)",
+            "選擇範本工作流 (.json / .png)",
             start,
-            "ComfyUI Workflow (*.json);;All Files (*)",
+            "ComfyUI Workflow (*.json *.png);;All Files (*)",
         )
         if not file_path:
             return

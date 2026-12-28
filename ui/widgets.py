@@ -155,6 +155,8 @@ class WorkflowRowWidget(QWidget):
         if info.parse_error:
             layout.addWidget(BadgeLabel("解析失敗", "#3B1D24", "#F87171", "#7F1D1D"))
         else:
+            if info.source_type == "png":
+                layout.addWidget(BadgeLabel("PNG", "#152836", "#38BDF8", "#23475E"))
             if info.has_underwear:
                 layout.addWidget(BadgeLabel("underwear", "#1D2642", "#93C5FD", "#2E3F6E"))
             if info.current_extra_clothing:

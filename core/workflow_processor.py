@@ -2,6 +2,8 @@ import copy
 import json
 import re
 import shutil
+import struct
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -73,7 +75,13 @@ class WorkflowInfo:
     bra_color: str  # "black", "white", "unknown"
     current_extra_clothing: List[str] = field(default_factory=list)
     lora_slots: List[LoraSlotInfo] = field(default_factory=list)
+    source_type: str = "json"  # "json" or "png"
+    output_filename: str = ""
     parse_error: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if not self.output_filename:
+            self.output_filename = Path(self.filename).with_suffix(".json").name
 
 
 @dataclass
@@ -85,6 +93,7 @@ class ScanSummary:
     detected_bra_color: str
     detected_lora_slots: List[LoraSlotInfo] = field(default_factory=list)
     detected_nodes: List[EditableNodeInfo] = field(default_factory=list)
+    source_kind: str = "json"  # "json" or "png"
     errors: List[str] = field(default_factory=list)
 
 
@@ -270,6 +279,124 @@ def _extract_candidate_traits(prompt: str) -> str:
     return _join_tags(result)
 
 
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+_IGNORED_APP_SUBDIRS = {
+    "logs",
+    "_internal",
+    "_backup",
+    "assets",
+    "tests",
+    "core",
+    "ui",
+    "scripts",
+    "build",
+    "dist",
+    ".venv",
+    ".git",
+    "__pycache__",
+}
+
+
+def extract_workflow_from_png(png_path: Path) -> Dict[str, Any]:
+    """Extract ComfyUI UI-format 'workflow' JSON embedded in a PNG file using stdlib only."""
+    with png_path.open("rb") as f:
+        sig = f.read(8)
+        if sig != _PNG_SIG:
+            raise ValueError("不是有效的 PNG 圖片")
+        while True:
+            hdr = f.read(8)
+            if len(hdr) < 8:
+                break
+            length, ctype = struct.unpack(">I4s", hdr)
+            if ctype in (b"tEXt", b"zTXt", b"iTXt"):
+                data = f.read(length)
+                f.seek(4, 1)  # skip CRC
+                nul = data.find(b"\x00")
+                if nul == -1:
+                    continue
+                keyword = data[:nul].decode("latin-1", errors="replace")
+                if keyword != "workflow":
+                    continue
+                rest = data[nul + 1 :]
+                if ctype == b"tEXt":
+                    text = rest.decode("utf-8", errors="replace")
+                elif ctype == b"zTXt":
+                    if len(rest) < 2:
+                        continue
+                    text = zlib.decompress(rest[1:]).decode("utf-8", errors="replace")
+                else:  # iTXt
+                    if len(rest) < 2:
+                        continue
+                    comp_flag = rest[0]
+                    # skip compression_method (1B), language_tag (nul), translated_keyword (nul)
+                    pos = 2
+                    for _ in range(2):
+                        next_nul = rest.find(b"\x00", pos)
+                        if next_nul == -1:
+                            pos = -1
+                            break
+                        pos = next_nul + 1
+                    if pos == -1:
+                        continue
+                    payload = rest[pos:]
+                    if comp_flag == 1:
+                        payload = zlib.decompress(payload)
+                    text = payload.decode("utf-8", errors="replace")
+                return json.loads(text)
+            elif ctype == b"IEND":
+                break
+            else:
+                f.seek(length + 4, 1)
+    raise ValueError("PNG 中找不到 ComfyUI workflow 資訊")
+
+
+def load_workflow_data(file_path: Path) -> Dict[str, Any]:
+    if file_path.suffix.lower() == ".png":
+        return extract_workflow_from_png(file_path)
+    return json.loads(file_path.read_text(encoding="utf-8"))
+
+
+def _is_comfy_png(png_path: Path) -> bool:
+    try:
+        extract_workflow_from_png(png_path)
+        return True
+    except Exception:
+        return False
+
+
+def find_local_workflow_dir(base_dir: Path) -> Optional[Path]:
+    """Auto-detect a workflow folder (.json or ComfyUI .png) next to the tool executable."""
+    if not base_dir.exists() or not base_dir.is_dir():
+        return None
+
+    # 1. Check immediate subdirectories first (skip internal/code folders)
+    try:
+        subdirs = sorted(
+            (p for p in base_dir.iterdir() if p.is_dir() and p.name not in _IGNORED_APP_SUBDIRS and not p.name.startswith(".")),
+            key=lambda p: p.name.lower(),
+        )
+    except OSError:
+        subdirs = []
+
+    for sub in subdirs:
+        jsons = [p for p in sub.glob("*.json") if p.name.lower() != "config.json"]
+        if jsons:
+            return sub
+        pngs = sorted(sub.glob("*.png"))
+        if pngs and any(_is_comfy_png(p) for p in pngs[:3]):
+            return sub
+
+    # 2. Check base_dir itself
+    root_jsons = [p for p in base_dir.glob("*.json") if p.name.lower() != "config.json"]
+    if root_jsons:
+        return base_dir
+    root_pngs = sorted(base_dir.glob("*.png"))
+    if root_pngs and any(_is_comfy_png(p) for p in root_pngs[:3]):
+        return base_dir
+
+    return None
+
+
 def scan_workflows_folder(folder: Path) -> ScanSummary:
     logger.info("Scanning workflow folder: %s", folder)
     workflows: List[WorkflowInfo] = []
@@ -287,13 +414,20 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
             errors=[msg],
         )
 
-    json_files = sorted(folder.glob("*.json"))
-    logger.info("Found %d .json files in %s", len(json_files), folder)
+    json_files = sorted(p for p in folder.glob("*.json") if p.name.lower() != "config.json")
+    source_kind = "json"
+    target_files = json_files
+    if not json_files:
+        png_files = sorted(folder.glob("*.png"))
+        if png_files:
+            source_kind = "png"
+            target_files = png_files
 
-    for file_path in json_files:
+    logger.info("Found %d %s files in %s", len(target_files), source_kind, folder)
+
+    for file_path in target_files:
         try:
-            raw = file_path.read_text(encoding="utf-8")
-            data = json.loads(raw)
+            data = load_workflow_data(file_path)
             pos_node = _find_positive_prompt_node(data)
             pos_prompt = _get_prompt_text(pos_node) if pos_node else ""
             pos_id = pos_node.get("id") if pos_node else None
@@ -334,6 +468,7 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
                     bra_color=bra_color,
                     current_extra_clothing=extra_found,
                     lora_slots=lora_slots,
+                    source_type=source_kind,
                 )
             )
         except Exception as exc:
@@ -352,6 +487,7 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
                     has_bra=False,
                     has_underwear=False,
                     bra_color="unknown",
+                    source_type=source_kind,
                     parse_error=str(exc),
                 )
             )
@@ -407,13 +543,14 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
     detected_nodes: List[EditableNodeInfo] = []
     if valid:
         try:
-            first_data = json.loads(valid[0].path.read_text(encoding="utf-8"))
+            first_data = load_workflow_data(valid[0].path)
             detected_nodes = extract_editable_nodes(first_data)
         except Exception as exc:
             logger.warning("Failed to extract editable nodes from %s: %s", valid[0].filename, exc)
 
     logger.info(
-        "Scan complete: %d valid, %d errors | detected_lora=%s | detected_bra_color=%s | lora_slots=%d | nodes=%d",
+        "Scan complete (%s): %d valid, %d errors | detected_lora=%s | detected_bra_color=%s | lora_slots=%d | nodes=%d",
+        source_kind,
         len(valid),
         len(errors),
         detected_lora,
@@ -429,6 +566,7 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
         detected_bra_color=detected_bra_color,
         detected_lora_slots=detected_lora_slots,
         detected_nodes=detected_nodes,
+        source_kind=source_kind,
         errors=errors,
     )
 
@@ -492,7 +630,7 @@ def extract_editable_nodes(data: Dict[str, Any]) -> List[EditableNodeInfo]:
 
 
 def load_template_nodes(template_path: Path) -> List[EditableNodeInfo]:
-    data = json.loads(template_path.read_text(encoding="utf-8"))
+    data = load_workflow_data(template_path)
     return extract_editable_nodes(data)
 
 
@@ -764,9 +902,43 @@ def apply_to_workflow_data(
 
 
 def preview_workflow(file_path: Path, options: BatchOptions) -> WorkflowDiff:
-    data = json.loads(file_path.read_text(encoding="utf-8"))
+    data = load_workflow_data(file_path)
     _, diff = apply_to_workflow_data(data, file_path.name, options)
     return diff
+
+
+def export_workflows_from_images(workflows: List[WorkflowInfo], output_dir: Path) -> BatchResult:
+    """Export raw embedded workflow JSONs from PNG images without modifying them."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    logger.info("Exporting raw workflows from %d items to %s", len(workflows), output_dir)
+
+    exported = 0
+    errors: List[str] = []
+    output_paths: List[Path] = []
+    for wf in workflows:
+        if wf.parse_error:
+            errors.append(f"{wf.filename}: {wf.parse_error}")
+            continue
+        try:
+            data = load_workflow_data(wf.path)
+            out_path = output_dir / wf.output_filename
+            out_path.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            output_paths.append(out_path)
+            exported += 1
+        except Exception as exc:
+            logger.exception("Failed to export %s", wf.filename)
+            errors.append(f"{wf.filename}: {exc}")
+
+    return BatchResult(
+        total_files=len(workflows),
+        updated_files=exported,
+        excluded_extra_count=0,
+        skipped_errors=errors,
+        output_paths=output_paths,
+    )
 
 
 def execute_batch(workflows: List[WorkflowInfo], options: BatchOptions) -> BatchResult:
@@ -796,22 +968,26 @@ def execute_batch(workflows: List[WorkflowInfo], options: BatchOptions) -> Batch
             continue
 
         try:
-            raw = wf.path.read_text(encoding="utf-8")
-            data = json.loads(raw)
+            data = load_workflow_data(wf.path)
             new_data, diff = apply_to_workflow_data(data, wf.filename, options)
 
             if diff.excluded_extra:
                 excluded_count += 1
 
+            out_name = wf.output_filename or Path(wf.filename).with_suffix(".json").name
             if options.output_mode == "new_folder":
                 assert options.output_dir is not None
-                out_path = options.output_dir / wf.filename
+                out_path = options.output_dir / out_name
             else:
-                out_path = wf.path
-                if options.create_backup:
-                    backup_dir = wf.path.parent / "_backup"
-                    backup_dir.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(wf.path, backup_dir / wf.filename)
+                if wf.source_type == "png":
+                    # Never overwrite a .png binary with JSON text; write .json alongside it
+                    out_path = wf.path.with_suffix(".json")
+                else:
+                    out_path = wf.path
+                    if options.create_backup:
+                        backup_dir = wf.path.parent / "_backup"
+                        backup_dir.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(wf.path, backup_dir / wf.filename)
 
             out_path.write_text(
                 json.dumps(new_data, ensure_ascii=False, indent=2) + "\n",
@@ -821,7 +997,7 @@ def execute_batch(workflows: List[WorkflowInfo], options: BatchOptions) -> Batch
             updated += 1
             logger.info(
                 "Updated %s | excluded_extra=%s | lora=%s->%s | prompt_changed=%s",
-                wf.filename,
+                out_path.name,
                 diff.excluded_extra,
                 diff.old_lora,
                 diff.new_lora,

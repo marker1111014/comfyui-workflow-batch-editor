@@ -9,6 +9,8 @@ from core.workflow_processor import (
     NodeOverride,
     execute_batch,
     execute_outfit_pack,
+    export_workflows_from_images,
+    find_local_workflow_dir,
     load_template_nodes,
     scan_workflows_folder,
 )
@@ -413,6 +415,71 @@ def test_expression_switching_and_6_outfit_pack(tmp_path: Path) -> None:
     tags_nude_22 = [t.strip() for t in pos_nude_22.split(",")]
     assert "shy" in tags_nude_22
     assert "happy" not in tags_nude_22
+
+
+def test_png_folder_export_6_outfits_and_auto_scan(tmp_path: Path) -> None:
+    png_zip = Path(
+        "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/adced591-8f73-4609-a65f-aee62e841524/scratch/output_check/output.zip"
+    )
+    if not png_zip.exists():
+        pytest.skip("output.zip not present")
+
+    app_dir = tmp_path / "app_dir"
+    (app_dir / "logs").mkdir(parents=True)
+    img_dir = app_dir / "my_images"
+    img_dir.mkdir(parents=True)
+
+    with zipfile.ZipFile(png_zip, "r") as z:
+        for info in z.infolist():
+            if not info.is_dir() and info.filename.endswith(".png"):
+                (img_dir / Path(info.filename).name).write_bytes(z.read(info.filename))
+
+    # 1. Auto-scan app_dir should skip 'logs' and find 'my_images'
+    detected = find_local_workflow_dir(app_dir)
+    assert detected == img_dir
+
+    # 2. Scan PNG folder directly as workflow folder
+    summary = scan_workflows_folder(img_dir)
+    assert summary.source_kind == "png"
+    assert len(summary.workflows) == 31
+    assert summary.errors == []
+    assert summary.detected_lora == "pukeygoddess-femmesoule-anima-sibob.safetensors"
+
+    # 3. Export raw JSONs from PNGs
+    raw_json_dir = tmp_path / "exported_jsons"
+    exp_res = export_workflows_from_images(summary.workflows, raw_json_dir)
+    assert exp_res.updated_files == 31
+    assert (raw_json_dir / "ComfyUI_00001_.json").exists()
+
+    # 4. Run 6-outfit pack directly from the PNG folder
+    pack_dir = tmp_path / "png_outfit_pack"
+    opts = BatchOptions(
+        old_traits=summary.detected_traits,
+        new_traits=summary.detected_traits,
+        old_lora=summary.detected_lora,
+        new_lora=summary.detected_lora,
+        expression="happy",
+        excluded_extra_filenames={"ComfyUI_00001_.png"},
+    )
+    pack_res = execute_outfit_pack(
+        summary.workflows,
+        opts,
+        pack_dir,
+        bra_color="white",
+        extra_color="black",
+    )
+    for folder_name, res in pack_res.folder_results.items():
+        assert res.updated_files == 31
+        assert (pack_dir / folder_name / "ComfyUI_00001_.json").exists()
+
+    d_nude_01 = json.loads((pack_dir / "nude and pantyhose" / "ComfyUI_00001_.json").read_text(encoding="utf-8"))
+    pos_01 = [n for n in d_nude_01["nodes"] if n["id"] == 11][0]["widgets_values_named"]["text"]
+    tags_01 = [t.strip() for t in pos_01.split(",")]
+    assert "nude" in tags_01
+    assert "nipples" in tags_01
+    assert "happy" in tags_01
+    assert "black pantyhose" not in tags_01
+
 
 
 
