@@ -1,26 +1,28 @@
 import copy
 import json
-import re
 import shutil
-import struct
-import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core.logger import get_logger
+from core.png_io import (
+    extract_workflow_from_png,
+    find_local_workflow_dir,
+    is_comfy_png,
+    load_workflow_data,
+)
+from core.prompt_transform import (
+    EXTRA_CLOTHING_OPTIONS,
+    EXTRA_CLOTHING_SET,
+    detect_bra_color,
+    extract_candidate_traits,
+    extract_pose_signature,
+    split_tags,
+    transform_prompt,
+)
 
 logger = get_logger("ComfyBatchEditor.Processor")
-
-EXTRA_CLOTHING_OPTIONS = [
-    "black thighhighs",
-    "white thighhighs",
-    "black pantyhose",
-    "white pantyhose",
-]
-
-EXTRA_CLOTHING_SET = {t.lower() for t in EXTRA_CLOTHING_OPTIONS}
-
 
 KNOWN_WIDGET_SCHEMAS: Dict[str, List[str]] = {
     "LoraLoaderModelOnly": ["lora_name", "strength_model"],
@@ -33,6 +35,16 @@ KNOWN_WIDGET_SCHEMAS: Dict[str, List[str]] = {
     "EmptyLatentImage": ["width", "height", "batch_size"],
     "ResolutionSelector": ["aspect_ratio", "megapixels", "multiple"],
     "SaveImage": ["filename_prefix"],
+}
+
+_SINGLE_INSTANCE_NODE_TYPES = {
+    "UNETLoader",
+    "CLIPLoader",
+    "VAELoader",
+    "KSampler",
+    "EmptyLatentImage",
+    "ResolutionSelector",
+    "SaveImage",
 }
 
 
@@ -72,7 +84,7 @@ class WorkflowInfo:
     lora_node_id: Optional[int]
     has_bra: bool
     has_underwear: bool
-    bra_color: str  # "black", "white", "unknown"
+    bra_color: str  # "black", "white", "nude", "unknown"
     current_extra_clothing: List[str] = field(default_factory=list)
     lora_slots: List[LoraSlotInfo] = field(default_factory=list)
     source_type: str = "json"  # "json" or "png"
@@ -103,8 +115,8 @@ class BatchOptions:
     new_traits: str
     old_lora: str
     new_lora: str
-    lora_strength: Optional[float] = None  # Deprecated single-node override; kept for compatibility
-    lora_strength_overrides: Dict[int, float] = field(default_factory=dict)  # node_id -> strength
+    lora_strength: Optional[float] = None
+    lora_strength_overrides: Dict[int, float] = field(default_factory=dict)
     node_overrides: List[NodeOverride] = field(default_factory=list)
     clothing_color: str = "keep"  # "keep", "black", "white", "nude"
     extra_clothing: str = "keep"  # "keep", "none", or one of EXTRA_CLOTHING_OPTIONS
@@ -146,36 +158,23 @@ class OutfitPackResult:
     folder_results: Dict[str, BatchResult] = field(default_factory=dict)
 
 
-def _split_tags(prompt: str) -> List[str]:
-    return [t.strip() for t in prompt.split(",") if t.strip()]
-
-
-def _join_tags(tags: List[str]) -> str:
-    return ", ".join(tags)
-
-
 def _find_positive_prompt_node(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     nodes = data.get("nodes")
     if not isinstance(nodes, list):
         return None
 
-    # Prefer CLIPTextEncode whose title mentions Positive
     for node in nodes:
         if node.get("type") == "CLIPTextEncode":
-            title = str(node.get("title") or "").lower()
-            if "positive" in title:
+            if "positive" in str(node.get("title") or "").lower():
                 return node
 
-    # Fallback: node ID 11 if it's CLIPTextEncode
     for node in nodes:
         if node.get("id") == 11 and node.get("type") == "CLIPTextEncode":
             return node
 
-    # Fallback: first CLIPTextEncode that isn't Negative
     for node in nodes:
         if node.get("type") == "CLIPTextEncode":
-            title = str(node.get("title") or "").lower()
-            if "negative" not in title:
+            if "negative" not in str(node.get("title") or "").lower():
                 return node
 
     return None
@@ -195,7 +194,6 @@ def _get_lora_info(node: Dict[str, Any]) -> Tuple[str, float]:
     named = node.get("widgets_values_named")
     vals = node.get("widgets_values") or []
     name = ""
-    strength = 1.0
     if isinstance(named, dict) and "lora_name" in named:
         name = str(named["lora_name"])
         raw_strength = named.get("strength_model", vals[1] if len(vals) >= 2 else 1.0)
@@ -219,12 +217,10 @@ def _find_character_lora_node(
     if not isinstance(nodes, list):
         return None
 
-    lora_types = {"LoraLoaderModelOnly", "LoraLoader"}
-    lora_nodes = [n for n in nodes if n.get("type") in lora_types]
+    lora_nodes = [n for n in nodes if n.get("type") in {"LoraLoaderModelOnly", "LoraLoader"}]
     if not lora_nodes:
         return None
 
-    # 1. Exact match on target_lora_name
     if target_lora_name:
         target_lower = target_lora_name.strip().lower()
         for node in lora_nodes:
@@ -232,169 +228,76 @@ def _find_character_lora_node(
             if name.strip().lower() == target_lower:
                 return node
 
-    # 2. Match node ID 63 if present
     for node in lora_nodes:
         if node.get("id") == 63:
             return node
 
-    # 3. Match a LoRA starting with "character_"
     for node in lora_nodes:
         name, _ = _get_lora_info(node)
         if "character_" in name.lower():
             return node
 
-    # 4. Fallback to last LoRA node in the chain
     return lora_nodes[-1]
 
 
-def _detect_bra_color(tags: List[str]) -> Tuple[bool, bool, str]:
-    lower_tags = [t.lower() for t in tags]
-    has_bra = any("lace bra" in t for t in lower_tags)
-    has_underwear = any("lace underwear" in t for t in lower_tags)
-    bra_color = "unknown"
-    for t in lower_tags:
-        if t == "black lace bra":
-            bra_color = "black"
-            break
-        if t == "white lace bra":
-            bra_color = "white"
-            break
-        if t == "nude":
-            bra_color = "nude"
-            break
-    return has_bra, has_underwear, bra_color
+def _extract_node_widgets(node: Dict[str, Any]) -> Dict[str, Any]:
+    named = node.get("widgets_values_named")
+    if isinstance(named, dict) and named:
+        return dict(named)
+    vals = node.get("widgets_values")
+    if not isinstance(vals, list) or not vals:
+        return {}
+    schema = KNOWN_WIDGET_SCHEMAS.get(str(node.get("type", "")))
+    if schema:
+        return {schema[i]: vals[i] for i in range(min(len(schema), len(vals)))}
+    return {f"arg_{i}": v for i, v in enumerate(vals)}
 
 
-def _extract_candidate_traits(prompt: str) -> str:
-    """Extract character traits before clothing tags, stripping any extra clothing."""
-    tags = _split_tags(prompt)
-    result: List[str] = []
-    for tag in tags:
-        low = tag.lower()
-        if low in ("black lace bra", "white lace bra", "lace bra", "nude"):
-            break
-        if low in EXTRA_CLOTHING_SET:
+def extract_editable_nodes(data: Dict[str, Any]) -> List[EditableNodeInfo]:
+    pos_node = _find_positive_prompt_node(data)
+    pos_id = pos_node.get("id") if pos_node else None
+    char_lora = _find_character_lora_node(data)
+    char_lora_id = char_lora.get("id") if char_lora else None
+
+    result: List[EditableNodeInfo] = []
+    for node in data.get("nodes", []):
+        nid = node.get("id")
+        ntype = str(node.get("type") or "")
+        if nid is None or not ntype:
             continue
-        result.append(tag)
-    return _join_tags(result)
-
-
-_PNG_SIG = b"\x89PNG\r\n\x1a\n"
-_IGNORED_APP_SUBDIRS = {
-    "logs",
-    "_internal",
-    "_backup",
-    "assets",
-    "tests",
-    "core",
-    "ui",
-    "scripts",
-    "build",
-    "dist",
-    ".venv",
-    ".git",
-    "__pycache__",
-}
-
-
-def extract_workflow_from_png(png_path: Path) -> Dict[str, Any]:
-    """Extract ComfyUI UI-format 'workflow' JSON embedded in a PNG file using stdlib only."""
-    with png_path.open("rb") as f:
-        sig = f.read(8)
-        if sig != _PNG_SIG:
-            raise ValueError("不是有效的 PNG 圖片")
-        while True:
-            hdr = f.read(8)
-            if len(hdr) < 8:
-                break
-            length, ctype = struct.unpack(">I4s", hdr)
-            if ctype in (b"tEXt", b"zTXt", b"iTXt"):
-                data = f.read(length)
-                f.seek(4, 1)  # skip CRC
-                nul = data.find(b"\x00")
-                if nul == -1:
-                    continue
-                keyword = data[:nul].decode("latin-1", errors="replace")
-                if keyword != "workflow":
-                    continue
-                rest = data[nul + 1 :]
-                if ctype == b"tEXt":
-                    text = rest.decode("utf-8", errors="replace")
-                elif ctype == b"zTXt":
-                    if len(rest) < 2:
-                        continue
-                    text = zlib.decompress(rest[1:]).decode("utf-8", errors="replace")
-                else:  # iTXt
-                    if len(rest) < 2:
-                        continue
-                    comp_flag = rest[0]
-                    # skip compression_method (1B), language_tag (nul), translated_keyword (nul)
-                    pos = 2
-                    for _ in range(2):
-                        next_nul = rest.find(b"\x00", pos)
-                        if next_nul == -1:
-                            pos = -1
-                            break
-                        pos = next_nul + 1
-                    if pos == -1:
-                        continue
-                    payload = rest[pos:]
-                    if comp_flag == 1:
-                        payload = zlib.decompress(payload)
-                    text = payload.decode("utf-8", errors="replace")
-                return json.loads(text)
-            elif ctype == b"IEND":
-                break
-            else:
-                f.seek(length + 4, 1)
-    raise ValueError("PNG 中找不到 ComfyUI workflow 資訊")
-
-
-def load_workflow_data(file_path: Path) -> Dict[str, Any]:
-    if file_path.suffix.lower() == ".png":
-        return extract_workflow_from_png(file_path)
-    return json.loads(file_path.read_text(encoding="utf-8"))
-
-
-def _is_comfy_png(png_path: Path) -> bool:
-    try:
-        extract_workflow_from_png(png_path)
-        return True
-    except Exception:
-        return False
-
-
-def find_local_workflow_dir(base_dir: Path) -> Optional[Path]:
-    """Auto-detect a workflow folder (.json or ComfyUI .png) next to the tool executable."""
-    if not base_dir.exists() or not base_dir.is_dir():
-        return None
-
-    # 1. Check immediate subdirectories first (skip internal/code folders)
-    try:
-        subdirs = sorted(
-            (p for p in base_dir.iterdir() if p.is_dir() and p.name not in _IGNORED_APP_SUBDIRS and not p.name.startswith(".")),
-            key=lambda p: p.name.lower(),
+        widgets = _extract_node_widgets(node)
+        if not widgets:
+            continue
+        result.append(
+            EditableNodeInfo(
+                node_id=int(nid),
+                node_type=ntype,
+                title=str(node.get("title") or ntype),
+                widgets=widgets,
+                is_positive_prompt=(nid == pos_id),
+                is_character_lora=(nid == char_lora_id),
+            )
         )
-    except OSError:
-        subdirs = []
 
-    for sub in subdirs:
-        jsons = [p for p in sub.glob("*.json") if p.name.lower() != "config.json"]
-        if jsons:
-            return sub
-        pngs = sorted(sub.glob("*.png"))
-        if pngs and any(_is_comfy_png(p) for p in pngs[:3]):
-            return sub
+    def _sort_key(n: EditableNodeInfo) -> Tuple[int, int]:
+        if n.node_type in ("LoraLoaderModelOnly", "LoraLoader"):
+            return (0, n.node_id)
+        if n.node_type in ("UNETLoader", "CLIPLoader", "VAELoader"):
+            return (1, n.node_id)
+        if n.node_type == "CLIPTextEncode" and not n.is_positive_prompt:
+            return (2, n.node_id)
+        if n.node_type == "KSampler":
+            return (3, n.node_id)
+        if n.is_positive_prompt:
+            return (5, n.node_id)
+        return (4, n.node_id)
 
-    # 2. Check base_dir itself
-    root_jsons = [p for p in base_dir.glob("*.json") if p.name.lower() != "config.json"]
-    if root_jsons:
-        return base_dir
-    root_pngs = sorted(base_dir.glob("*.png"))
-    if root_pngs and any(_is_comfy_png(p) for p in root_pngs[:3]):
-        return base_dir
+    result.sort(key=_sort_key)
+    return result
 
-    return None
+
+def load_template_nodes(template_path: Path) -> List[EditableNodeInfo]:
+    return extract_editable_nodes(load_workflow_data(template_path))
 
 
 def scan_workflows_folder(folder: Path) -> ScanSummary:
@@ -415,13 +318,18 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
         )
 
     json_files = sorted(p for p in folder.glob("*.json") if p.name.lower() != "config.json")
+    png_files = sorted(folder.glob("*.png"))
     source_kind = "json"
     target_files = json_files
-    if not json_files:
-        png_files = sorted(folder.glob("*.png"))
-        if png_files:
-            source_kind = "png"
-            target_files = png_files
+    if json_files and png_files:
+        logger.info(
+            "Folder contains both %d .json and %d .png files; prioritizing .json files.",
+            len(json_files),
+            len(png_files),
+        )
+    elif not json_files and png_files:
+        source_kind = "png"
+        target_files = png_files
 
     logger.info("Found %d %s files in %s", len(target_files), source_kind, folder)
 
@@ -436,10 +344,9 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
             lora_name, lora_strength = _get_lora_info(lora_node) if lora_node else ("", 1.0)
             lora_id = lora_node.get("id") if lora_node else None
 
-            lora_types = {"LoraLoaderModelOnly", "LoraLoader"}
             lora_slots: List[LoraSlotInfo] = []
             for n in data.get("nodes", []):
-                if n.get("type") in lora_types and n.get("id") is not None:
+                if n.get("type") in {"LoraLoaderModelOnly", "LoraLoader"} and n.get("id") is not None:
                     sname, sstrength = _get_lora_info(n)
                     lora_slots.append(
                         LoraSlotInfo(
@@ -450,8 +357,8 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
                         )
                     )
 
-            tags = _split_tags(pos_prompt)
-            has_bra, has_underwear, bra_color = _detect_bra_color(tags)
+            tags = split_tags(pos_prompt)
+            has_bra, has_underwear, bra_color = detect_bra_color(tags)
             extra_found = [t for t in tags if t.lower() in EXTRA_CLOTHING_SET]
 
             workflows.append(
@@ -498,9 +405,9 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
     detected_strength = 1.0
     detected_bra_color = "unknown"
     detected_lora_slots: List[LoraSlotInfo] = []
+    detected_nodes: List[EditableNodeInfo] = []
 
     if valid:
-        # Most common candidate traits
         trait_counts: Dict[str, int] = {}
         lora_counts: Dict[str, int] = {}
         color_counts: Dict[str, int] = {}
@@ -508,7 +415,7 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
         slot_map: Dict[int, LoraSlotInfo] = {}
 
         for w in valid:
-            cand = _extract_candidate_traits(w.positive_prompt)
+            cand = extract_candidate_traits(w.positive_prompt)
             if cand:
                 trait_counts[cand] = trait_counts.get(cand, 0) + 1
             if w.lora_name:
@@ -528,7 +435,6 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
                     slot_map[slot.node_id].is_character = True
 
         detected_lora_slots = [slot_map[nid] for nid in slot_order]
-
         if trait_counts:
             detected_traits = max(trait_counts, key=lambda k: trait_counts[k])
         if lora_counts:
@@ -540,22 +446,18 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
         if color_counts:
             detected_bra_color = max(color_counts, key=lambda k: color_counts[k])
 
-    detected_nodes: List[EditableNodeInfo] = []
-    if valid:
         try:
-            first_data = load_workflow_data(valid[0].path)
-            detected_nodes = extract_editable_nodes(first_data)
+            detected_nodes = extract_editable_nodes(load_workflow_data(valid[0].path))
         except Exception as exc:
             logger.warning("Failed to extract editable nodes from %s: %s", valid[0].filename, exc)
 
     logger.info(
-        "Scan complete (%s): %d valid, %d errors | detected_lora=%s | detected_bra_color=%s | lora_slots=%d | nodes=%d",
+        "Scan complete (%s): %d valid, %d errors | detected_lora=%s | detected_bra_color=%s | nodes=%d",
         source_kind,
         len(valid),
         len(errors),
         detected_lora,
         detected_bra_color,
-        len(detected_lora_slots),
         len(detected_nodes),
     )
     return ScanSummary(
@@ -571,198 +473,67 @@ def scan_workflows_folder(folder: Path) -> ScanSummary:
     )
 
 
-def _extract_node_widgets(node: Dict[str, Any]) -> Dict[str, Any]:
-    named = node.get("widgets_values_named")
-    if isinstance(named, dict) and named:
-        return dict(named)
-    vals = node.get("widgets_values")
-    if not isinstance(vals, list) or not vals:
-        return {}
-    schema = KNOWN_WIDGET_SCHEMAS.get(str(node.get("type", "")))
-    if schema:
-        return {schema[i]: vals[i] for i in range(min(len(schema), len(vals)))}
-    return {f"arg_{i}": v for i, v in enumerate(vals)}
-
-
-def extract_editable_nodes(data: Dict[str, Any]) -> List[EditableNodeInfo]:
-    pos_node = _find_positive_prompt_node(data)
-    pos_id = pos_node.get("id") if pos_node else None
-    char_lora = _find_character_lora_node(data)
-    char_lora_id = char_lora.get("id") if char_lora else None
-
-    result: List[EditableNodeInfo] = []
-    for node in data.get("nodes", []):
-        nid = node.get("id")
-        ntype = str(node.get("type") or "")
-        if nid is None or not ntype:
+def match_filenames_from_reference(
+    workflows: List[WorkflowInfo], ref_folder: Path
+) -> Tuple[int, int]:
+    """Match loaded workflows against a reference .json folder by pose tags and update output_filename."""
+    ref_summary = scan_workflows_folder(ref_folder)
+    ref_entries: List[Tuple[str, str, Set[str]]] = []
+    sig_to_names: Dict[str, List[str]] = {}
+    for rw in ref_summary.workflows:
+        if rw.parse_error or not rw.positive_prompt:
             continue
-        widgets = _extract_node_widgets(node)
-        if not widgets:
+        sig = extract_pose_signature(rw.positive_prompt)
+        if sig:
+            sig_to_names.setdefault(sig, []).append(rw.output_filename)
+            ref_entries.append((rw.output_filename, sig, set(sig.split(","))))
+
+    matched = 0
+    used_names: Set[str] = set()
+    unmatched: List[WorkflowInfo] = []
+
+    # Pass 1: exact pose signature match
+    for wf in workflows:
+        if wf.parse_error or not wf.positive_prompt:
             continue
-        title = str(node.get("title") or ntype)
-        result.append(
-            EditableNodeInfo(
-                node_id=int(nid),
-                node_type=ntype,
-                title=title,
-                widgets=widgets,
-                is_positive_prompt=(nid == pos_id),
-                is_character_lora=(nid == char_lora_id),
-            )
-        )
-
-    # Sort: LoRA nodes first, then Loaders, Negative Prompt, KSampler, rest
-    def _sort_key(n: EditableNodeInfo) -> Tuple[int, int]:
-        if n.node_type in ("LoraLoaderModelOnly", "LoraLoader"):
-            return (0, n.node_id)
-        if n.node_type in ("UNETLoader", "CLIPLoader", "VAELoader"):
-            return (1, n.node_id)
-        if n.node_type == "CLIPTextEncode" and not n.is_positive_prompt:
-            return (2, n.node_id)
-        if n.node_type == "KSampler":
-            return (3, n.node_id)
-        if n.is_positive_prompt:
-            return (5, n.node_id)
-        return (4, n.node_id)
-
-    result.sort(key=_sort_key)
-    return result
-
-
-def load_template_nodes(template_path: Path) -> List[EditableNodeInfo]:
-    data = load_workflow_data(template_path)
-    return extract_editable_nodes(data)
-
-
-def transform_prompt(
-    prompt: str,
-    old_traits: str,
-    new_traits: str,
-    clothing_color: str,
-    extra_clothing: str,
-    exclude_extra: bool,
-    expression: str = "keep",
-) -> str:
-    """Transform a single ComfyUI positive prompt according to user options."""
-    tags = _split_tags(prompt)
-    old_tags = _split_tags(old_traits) if old_traits.strip() else []
-    new_tags = _split_tags(new_traits) if new_traits.strip() else []
-
-    # 1. Replace character traits
-    replaced_traits_end_idx: Optional[int] = None
-    if old_tags and new_tags:
-        n = len(old_tags)
-        old_lower = [t.lower() for t in old_tags]
-        tags_lower = [t.lower() for t in tags]
-        for i in range(len(tags) - n + 1):
-            if tags_lower[i : i + n] == old_lower:
-                tags = tags[:i] + new_tags + tags[i + n :]
-                replaced_traits_end_idx = i + len(new_tags)
-                break
+        sig = extract_pose_signature(wf.positive_prompt)
+        candidates = sig_to_names.get(sig)
+        if candidates:
+            name = candidates.pop(0)
+            wf.output_filename = name
+            used_names.add(name)
+            matched += 1
         else:
-            # Fallback: try raw substring replacement if exact tag sequence didn't match
-            if old_traits.strip() in prompt:
-                prompt_sub = prompt.replace(old_traits.strip(), new_traits.strip(), 1)
-                tags = _split_tags(prompt_sub)
-    elif new_tags and not old_tags:
-        # If user didn't specify old_traits, replace everything before lace bra or nude
-        bra_idx = next(
-            (i for i, t in enumerate(tags) if t.lower() in ("black lace bra", "white lace bra", "lace bra", "nude")),
-            None,
-        )
-        if bra_idx is not None:
-            preserved_extra = [t for t in tags[:bra_idx] if t.lower() in EXTRA_CLOTHING_SET]
-            tags = new_tags + preserved_extra + tags[bra_idx:]
-            replaced_traits_end_idx = len(new_tags)
+            unmatched.append(wf)
 
-    # 2. Update clothing color (lace bra & lace underwear, or nude + nipples)
-    if clothing_color == "nude":
-        has_nipples_already = any(t.lower() == "nipples" for t in tags)
-        updated_tags: List[str] = []
-        nude_inserted = False
-        for t in tags:
-            low = t.lower()
-            if low in ("black lace bra", "white lace bra", "lace bra", "nude"):
-                if not nude_inserted:
-                    updated_tags.append("nude")
-                    if not has_nipples_already:
-                        updated_tags.append("nipples")
-                    nude_inserted = True
-            elif low in ("black lace underwear", "white lace underwear", "lace underwear"):
+    # Pass 2: Jaccard tag-set similarity fallback for slightly edited poses
+    for wf in unmatched:
+        wf_set = set(extract_pose_signature(wf.positive_prompt).split(","))
+        best_score = 0.0
+        best_name: Optional[str] = None
+        for rname, _, rset in ref_entries:
+            if not wf_set or not rset:
                 continue
-            else:
-                updated_tags.append(t)
-        tags = updated_tags
-    elif clothing_color in ("black", "white"):
-        updated_tags = []
-        bra_inserted = False
-        for t in tags:
-            low = t.lower()
-            if low in ("black lace bra", "white lace bra", "lace bra", "nude"):
-                if not bra_inserted:
-                    updated_tags.append(f"{clothing_color} lace bra")
-                    bra_inserted = True
-            elif low in ("black lace underwear", "white lace underwear", "lace underwear"):
-                updated_tags.append(f"{clothing_color} lace underwear")
-            elif low == "nipples":
-                continue
-            else:
-                updated_tags.append(t)
-        tags = updated_tags
+            inter = len(wf_set & rset)
+            union = len(wf_set | rset)
+            score = inter / union if union else 0.0
+            # Slight preference for unused reference names
+            adj_score = score + (0.01 if rname not in used_names else 0.0)
+            if score >= 0.55 and adj_score > best_score:
+                best_score = adj_score
+                best_name = rname
+        if best_name is not None:
+            wf.output_filename = best_name
+            used_names.add(best_name)
+            matched += 1
 
-    # 3. Update extra clothing (only if NOT excluded)
-    if not exclude_extra and extra_clothing != "keep":
-        # Remove any existing extra clothing tags to prevent duplicates
-        cleaned_tags = [t for t in tags if t.lower() not in EXTRA_CLOTHING_SET]
-
-        if extra_clothing != "none" and extra_clothing.strip():
-            # Insert right before lace bra / nude if present, else right after character traits
-            insert_idx = next(
-                (
-                    i
-                    for i, t in enumerate(cleaned_tags)
-                    if t.lower() in ("black lace bra", "white lace bra", "lace bra", "nude")
-                ),
-                None,
-            )
-            if insert_idx is None:
-                if replaced_traits_end_idx is not None:
-                    insert_idx = min(replaced_traits_end_idx, len(cleaned_tags))
-                elif new_tags:
-                    insert_idx = min(len(new_tags), len(cleaned_tags))
-                elif old_tags:
-                    insert_idx = min(len(old_tags), len(cleaned_tags))
-                else:
-                    insert_idx = len(cleaned_tags)
-            cleaned_tags.insert(insert_idx, extra_clothing.strip())
-
-        tags = cleaned_tags
-
-    # 4. Update character expression (applies to all workflows)
-    if expression in ("happy", "shy"):
-        expr_tags: List[str] = []
-        i = 0
-        replaced_expr = False
-        while i < len(tags):
-            low = tags[i].lower()
-            next_low = tags[i + 1].lower() if i + 1 < len(tags) else ""
-            if low == "silly" and next_low == "blush":
-                if not replaced_expr:
-                    expr_tags.append(expression)
-                    replaced_expr = True
-                i += 2
-                continue
-            if low in ("silly", "happy", "shy"):
-                if not replaced_expr:
-                    expr_tags.append(expression)
-                    replaced_expr = True
-                i += 1
-                continue
-            expr_tags.append(tags[i])
-            i += 1
-        tags = expr_tags
-
-    return _join_tags(tags)
+    logger.info(
+        "Matched %d / %d workflows against reference folder %s",
+        matched,
+        len(workflows),
+        ref_folder,
+    )
+    return matched, len(workflows)
 
 
 def apply_to_workflow_data(
@@ -773,18 +544,28 @@ def apply_to_workflow_data(
     new_data = copy.deepcopy(data)
     exclude_extra = filename in options.excluded_extra_filenames
 
-    # 0. Apply generic batch node overrides (LoRA names, UNET, Negative Prompt, KSampler, etc.)
     node_changes: List[str] = []
     if options.node_overrides:
-        nodes_by_id = {
-            int(n["id"]): n
-            for n in new_data.get("nodes", [])
-            if n.get("id") is not None
-        }
+        nodes = new_data.get("nodes", [])
+        nodes_by_id = {int(n["id"]): n for n in nodes if n.get("id") is not None}
+        nodes_by_type: Dict[str, List[Dict[str, Any]]] = {}
+        for n in nodes:
+            t = str(n.get("type") or "")
+            if t:
+                nodes_by_type.setdefault(t, []).append(n)
+
         for ov in options.node_overrides:
             target = nodes_by_id.get(ov.node_id)
             if target is None or str(target.get("type") or "") != ov.node_type:
+                # Fallback: single-instance node types can match by type even if ID changed
+                if ov.node_type in _SINGLE_INSTANCE_NODE_TYPES:
+                    cands = nodes_by_type.get(ov.node_type, [])
+                    target = cands[0] if len(cands) == 1 else None
+                else:
+                    target = None
+            if target is None:
                 continue
+
             named = target.get("widgets_values_named")
             vals = target.get("widgets_values")
             schema = (
@@ -812,7 +593,7 @@ def apply_to_workflow_data(
                     changed_keys.append(f"{key}: {old_val} → {new_val}")
             if changed_keys:
                 node_changes.append(
-                    f"Node #{ov.node_id} ({ov.node_type}): " + ", ".join(changed_keys)
+                    f"Node #{target.get('id')} ({ov.node_type}): " + ", ".join(changed_keys)
                 )
 
     pos_node = _find_positive_prompt_node(new_data)
@@ -849,15 +630,13 @@ def apply_to_workflow_data(
             lora_node["widgets_values_named"]["lora_name"] = new_lora
         new_strength = old_strength
 
-    # Build per-node strength overrides
     effective_overrides: Dict[int, float] = dict(options.lora_strength_overrides)
     if options.lora_strength is not None and lora_node and lora_node.get("id") is not None:
         effective_overrides.setdefault(int(lora_node["id"]), float(options.lora_strength))
 
     lora_strength_changes: List[Tuple[int, str, float, float]] = []
-    lora_types = {"LoraLoaderModelOnly", "LoraLoader"}
     for node in new_data.get("nodes", []):
-        if node.get("type") not in lora_types or node.get("id") is None:
+        if node.get("type") not in {"LoraLoaderModelOnly", "LoraLoader"} or node.get("id") is None:
             continue
         nid = int(node["id"])
         cur_name, cur_strength = _get_lora_info(node)
@@ -980,8 +759,7 @@ def execute_batch(workflows: List[WorkflowInfo], options: BatchOptions) -> Batch
                 out_path = options.output_dir / out_name
             else:
                 if wf.source_type == "png":
-                    # Never overwrite a .png binary with JSON text; write .json alongside it
-                    out_path = wf.path.with_suffix(".json")
+                    out_path = wf.path.with_name(out_name)
                 else:
                     out_path = wf.path
                     if options.create_backup:

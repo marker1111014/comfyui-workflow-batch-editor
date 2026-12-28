@@ -157,6 +157,9 @@ class WorkflowRowWidget(QWidget):
         else:
             if info.source_type == "png":
                 layout.addWidget(BadgeLabel("PNG", "#152836", "#38BDF8", "#23475E"))
+                default_json = Path(info.filename).with_suffix(".json").name
+                if info.output_filename and info.output_filename != default_json:
+                    layout.addWidget(BadgeLabel(f"→ {info.output_filename}", "#122B24", "#34D399", "#1E4A3D"))
             if info.has_underwear:
                 layout.addWidget(BadgeLabel("underwear", "#1D2642", "#93C5FD", "#2E3F6E"))
             if info.current_extra_clothing:

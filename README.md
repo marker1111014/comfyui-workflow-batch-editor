@@ -1,30 +1,35 @@
-# ComfyUI 角色工作流批量編輯器 (ComfyBatchEditor)
+# ComfyUI 工作流批量工具 (ComfyBatchEditor)
 
-直覺、深色卡片式介面的 ComfyUI 工作流批量修改工具，支援 **Windows** 與 **Arch Linux**。
+專為 ComfyUI 角色工作流設計的深色桌面批量編輯工具，支援 **Windows** 與 **Arch Linux**。
 
 ## 主要功能
 
-- **一鍵載入／拖放資料夾**：自動掃描資料夾內所有 `.json` 工作流，自動偵測目前的角色特徵、角色 LoRA 與內衣顏色。
-- **角色特徵提示詞替換**：批量替換角色特徵段落（支援連續多次更換不同角色，自動過濾舊的絲襪標籤避免重複）。
-- **角色 LoRA 替換**：精準更新角色 LoRA 節點（支援純檔名如 `xxx.safetensors` 與強度微調，不影響其他風格／光影 LoRA）。
-- **內衣顏色切換**：一鍵切換 `black` / `white`，自動同步更新 `lace bra` 與有出現的 `lace underwear`。
-- **額外衣物與獨立排除清單**：支援 `black/white thighhighs` 與 `black/white pantyhose`（切換時自動取代舊標籤），右側清單可勾選排除不想加上額外衣物的工作流，並支援**記住常用排除名單**。
-- **差異預覽與安全輸出**：套用前可預覽每個檔案修改前後的 Prompt 與 LoRA 差異；支援「另存新資料夾（保留原檔名）」或「覆寫原檔（自動備份至 `_backup`）」。
-- **預設開啟執行日誌**：自動寫入程式同目錄下的 `logs/comfy_batch_editor.log`（最多保留 5 份 2MB 滾動日誌），介面右上角「執行日誌」可一鍵複製日誌用於排錯。
+- **支援 `.json` 與 ComfyUI `.png` 圖片資料夾**：
+  - 可直接選擇或拖放包含 `.json` 或 ComfyUI 產圖 `.png` 的資料夾，自動讀取內嵌工作流。
+  - 若尚未設定路徑，啟動時會自動掃描執行檔同目錄（及子資料夾）是否有工作流並自動載入。
+  - 載入 PNG 資料夾時提供 **「還原檔名」**（比對既有 `.json` 資料夾的姿勢標籤，把流水號還原成 `01bra_lace.json` 等原檔名）與 **「匯出 JSON」**。
+- **日常換角（「日常換角」分頁）**：
+  - 自動偵測目前角色特徵與 LoRA，並支援 **常用角色 Preset 記憶**（一鍵切換多組角色設定）。
+  - 支援內衣切換（保持／黑色／白色／**全裸 `nude, nipples`**）、絲襪（`thighhighs` / `pantyhose`）與人物表情（`happy` / `shy`）。
+  - 右側清單可勾選控制「絲襪套用範圍」（取消勾選 = 排除絲襪，其餘角色／LoRA／內衣／表情仍同步更新），並支援記憶常用排除名單與單檔差異預覽。
+- **一鍵產出 6 種服裝資料夾**：
+  - 點擊底部 **「產出 6 種服裝」**，自動建立 `bra`、`nude`、`bra and thighhigh`、`nude and thighhigh`、`bra and pantyhose`、`nude and pantyhose` 共 6 個資料夾。
+- **節點批量設定（「節點設定」分頁）**：
+  - 可批量修改所有 LoRA 節點檔名與強度、`UNETLoader`、`CLIPLoader`、`VAELoader`、負向提示詞、`KSampler`、`EmptyLatentImage` 等參數（同步更新 `widgets_values` 與 `widgets_values_named`），並支援 **從範本 `.json` / `.png` 一鍵匯入差異**。
+- **背景非同步處理與預設日誌**：
+  - 掃描與批次輸出於背景執行不卡頓介面；預設寫入 `logs/comfy_batch_editor.log` 滾動日誌，右上角「執行日誌」可一鍵複製排錯。
 
 ---
 
 ## 執行與打包方式
 
-### Arch Linux
-- 已編譯好的單一執行檔位於：`dist/ComfyBatchEditor`（雙擊或終端機執行 `./ComfyBatchEditor` 即可）。
-- 若要從原始碼重新打包：
-  ```bash
-  python -m venv .venv
-  .venv/bin/pip install -r requirements.txt
-  ./build_linux.sh
-  ```
+### 直接下載執行（Windows / Arch Linux）
+- 至 GitHub Releases 下載對應平台的壓縮檔，**解壓縮到資料夾內**後執行其中的 `ComfyBatchEditor.exe`（Windows）或 `ComfyBatchEditor`（Arch Linux）。
 
-### Windows
-- 在 Windows 環境下雙擊執行 `build_windows.bat`，會自動建立虛擬環境並打包出 `dist\ComfyBatchEditor.exe`（單一執行檔，雙擊即開）。
-- 或者將專案推送到 GitHub，`.github/workflows/build.yml` 會自動在雲端同時編譯好 `ComfyBatchEditor.exe`（Windows）與 `ComfyBatchEditor`（Linux）。
+### 從原始碼執行或重新打包
+```bash
+python -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+- Linux：`./build_linux.sh`（產出於 `dist/ComfyBatchEditor/`）
+- Windows：雙擊 `build_windows.bat`（產出於 `dist\ComfyBatchEditor\`）

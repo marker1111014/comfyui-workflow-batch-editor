@@ -84,7 +84,7 @@ QLabel#HintLabel {{
 }}
 
 /* Inputs */
-QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox {{
+QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
     background-color: #0C0F18;
     border: 1px solid #252C40;
     border-radius: 8px;
@@ -93,12 +93,25 @@ QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox {{
     selection-background-color: #7C5CFF;
 }}
 
-QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
+QComboBox::drop-down {{
+    border: none;
+    width: 22px;
+}}
+
+QComboBox QAbstractItemView {{
+    background-color: #131722;
+    border: 1px solid #2B334D;
+    selection-background-color: #231D45;
+    color: #EEF1F8;
+    outline: none;
+}}
+
+QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{
     border: 1px solid #7C5CFF;
     background-color: #0F1320;
 }}
 
-QLineEdit:disabled, QPlainTextEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{
+QLineEdit:disabled, QPlainTextEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {{
     color: #5C647A;
     background-color: #090B11;
     border-color: #1B2030;

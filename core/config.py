@@ -33,6 +33,7 @@ class AppConfig:
     create_backup_on_overwrite: bool = True
     excluded_extra_workflows: List[str] = field(default_factory=list)
     saved_exclude_presets: dict = field(default_factory=dict)
+    character_presets: dict = field(default_factory=dict)
 
 
 def load_config() -> AppConfig:

@@ -12,6 +12,7 @@ from core.workflow_processor import (
     export_workflows_from_images,
     find_local_workflow_dir,
     load_template_nodes,
+    match_filenames_from_reference,
     scan_workflows_folder,
 )
 
@@ -479,6 +480,38 @@ def test_png_folder_export_6_outfits_and_auto_scan(tmp_path: Path) -> None:
     assert "nipples" in tags_01
     assert "happy" in tags_01
     assert "black pantyhose" not in tags_01
+
+
+def test_match_png_filenames_from_reference(tmp_path: Path) -> None:
+    png_zip = Path(
+        "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/adced591-8f73-4609-a65f-aee62e841524/scratch/output_check/output.zip"
+    )
+    ref_zip = Path(
+        "/home/antigravity/upload/1b618c8b-a655-440a-8ac5-f0e6ac2641c0/新增資料夾.zip"
+    )
+    if not png_zip.exists() or not ref_zip.exists():
+        pytest.skip("Required zip archives not present")
+
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    with zipfile.ZipFile(png_zip, "r") as z:
+        for info in z.infolist():
+            if not info.is_dir() and info.filename.endswith(".png"):
+                (img_dir / Path(info.filename).name).write_bytes(z.read(info.filename))
+
+    ref_dir = tmp_path / "ref"
+    ref_dir.mkdir()
+    with zipfile.ZipFile(ref_zip, "r") as z:
+        for info in z.infolist():
+            if info.filename.endswith(".json"):
+                (ref_dir / Path(info.filename).name).write_bytes(z.read(info.filename))
+
+    summary = scan_workflows_folder(img_dir)
+    matched, total = match_filenames_from_reference(summary.workflows, ref_dir)
+    assert total == 31
+    assert matched == 31
+    assert summary.workflows[0].output_filename == "01bra_lace.json"
+
 
 
 
